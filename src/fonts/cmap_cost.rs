@@ -5,8 +5,9 @@ use ttf_parser::{Face, FaceParsingError, Tag};
 /// How many `cmap` entries one lookup may have to go through. A real font has
 /// a few subtables, each searched by bisection; the one format searched entry
 /// by entry (13, "many-to-one range mappings") serves last-resort fonts of
-/// some hundred ranges.
-const MAX_ENTRIES_PER_LOOKUP: usize = 1 << 14;
+/// some hundred ranges. The map of a font to embed takes a lookup for each of
+/// sixty thousand characters.
+const MAX_ENTRIES_PER_LOOKUP: usize = 2048;
 
 /// [`Face::parse`] for a font program out of a file: refused when looking one
 /// character up in it costs more than any real font's does, since every

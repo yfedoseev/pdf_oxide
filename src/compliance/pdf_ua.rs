@@ -42,6 +42,7 @@
 //! ```
 
 use super::types::{ComplianceWarning, WarningCode};
+use crate::compliance::findings::{add_finding, finding_text};
 use crate::document::{PdfDocument, Resolved};
 use crate::error::Result;
 use crate::object::Object;
@@ -192,13 +193,15 @@ impl UaValidationResult {
 
     /// Add an error to the result.
     pub fn add_error(&mut self, error: UaComplianceError) {
-        self.errors.push(error);
+        let code = error.code;
+        add_finding(&mut self.errors, error, |rest| UaComplianceError::new(code, rest));
         self.is_compliant = false;
     }
 
     /// Add a warning to the result.
     pub fn add_warning(&mut self, warning: ComplianceWarning) {
-        self.warnings.push(warning);
+        let code = warning.code;
+        add_finding(&mut self.warnings, warning, |rest| ComplianceWarning::new(code, rest));
     }
 
     /// Check if there are any errors.
@@ -251,7 +254,7 @@ impl UaComplianceError {
     pub fn new(code: UaErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
-            message: message.into(),
+            message: finding_text(message),
             location: None,
             wcag_ref: None,
             clause: None,
@@ -260,7 +263,7 @@ impl UaComplianceError {
 
     /// Set the location.
     pub fn with_location(mut self, location: impl Into<String>) -> Self {
-        self.location = Some(location.into());
+        self.location = Some(finding_text(location));
         self
     }
 
@@ -689,7 +692,9 @@ impl PdfUaValidator {
             };
             // A map that cannot be read maps nothing a reader can use.
             let data = match document.resolve_shared(tu) {
-                Ok(map) if matches!(*map, Object::Stream { .. }) => map.decode_stream_data().ok(),
+                Ok(map) if matches!(*map, Object::Stream { .. }) => {
+                    document.stream_data_at(tu).ok()
+                },
                 _ => None,
             };
             let Some(data) = data else {
@@ -1650,11 +1655,17 @@ fn validate_media_clips(document: &PdfDocument, result: &mut UaValidationResult)
         Object::Dictionary(d) => Some(d.clone()),
         _ => None,
     };
+    let mut reader = crate::actions::ActionReader::new(&load);
+    let mut actions = std::collections::HashSet::new();
     for (page, annot) in annots {
         if annot.get("Subtype").and_then(Object::as_name) != Some("Screen") {
             continue;
         }
-        for (_, action) in crate::actions::triggers(&annot, &load) {
+        for (_, action) in reader.triggers(&annot) {
+            // One action may be that of many annotations.
+            if action.as_reference().is_some_and(|r| !actions.insert(r)) {
+                continue;
+            }
             let Some(action) = dict_of(&action) else {
                 continue;
             };

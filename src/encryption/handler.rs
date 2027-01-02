@@ -34,6 +34,44 @@ pub struct EncryptionHandler {
     filter_keys: HashMap<String, Option<Vec<u8>>>,
 }
 
+/// Fails where a file of `scheme`, whose keys are made with MD5 (§7.6.2, Algorithm 1, and
+/// §7.6.3.3, Algorithm 2), is not to be read: by this build, by the active provider of
+/// algorithms, or by the active policy. Said when the file is opened, and not by each
+/// object of it.
+fn ensure_keys_with_md5_may_be_read(scheme: &str) -> Result<()> {
+    #[cfg(not(legacy_crypto))]
+    return Err(Error::InvalidPdf(format!(
+        "pdf_oxide compiled without the legacy algorithms (`legacy-crypto` off or `fips` on): \
+         PDF {scheme} (its keys are made with MD5) is not supported. A build without `fips` \
+         and with `legacy-crypto` (the default) reads it."
+    )));
+    #[cfg(legacy_crypto)]
+    {
+        use crate::crypto;
+        let provider = crypto::active();
+        if !provider.is_legacy_allowed() {
+            return Err(Error::InvalidPdf(format!(
+                "active CryptoProvider '{}' rejects PDF {scheme} (its keys are made with MD5; \
+                 FIPS 140-3 forbids MD5). Re-encrypt the document at R=6 (AES-256) or build \
+                 pdf_oxide without the 'fips' feature so the default 'rust-crypto' provider \
+                 stays active.",
+                provider.name()
+            )));
+        }
+        crypto::record_algorithm_use(crypto::AlgorithmId::HashMd5);
+        let policy = crypto::active_policy();
+        if !policy.allows(crypto::AlgorithmId::HashMd5, crypto::AlgorithmUse::Read) {
+            return Err(Error::InvalidPdf(format!(
+                "active crypto SecurityPolicy (mode={}) forbids opening PDF {scheme} (its keys \
+                 are made with MD5, denied for read). Set a 'compat' crypto policy to read \
+                 legacy-encrypted documents.",
+                policy.mode().token()
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl EncryptionHandler {
     /// Create a new encryption handler from an encryption dictionary.
     ///
@@ -58,58 +96,16 @@ impl EncryptionHandler {
             dict.revision
         );
 
-        // Compile-time gate: without the legacy algorithms (`legacy-crypto` off
-        // or `fips` on), R≤4 is unsupported since MD5 key derivation is not
-        // compiled in.
-        #[cfg(not(legacy_crypto))]
-        if dict.revision <= 4 {
-            return Err(Error::InvalidPdf(format!(
-                "pdf_oxide compiled without the legacy algorithms (`legacy-crypto` off \
-                 or `fips` on): PDF Standard Security R={} (R≤4 requires MD5 key \
-                 derivation) is not supported. A build without `fips` and with \
-                 `legacy-crypto` (the default) reads it.",
-                dict.revision
-            )));
+        // The version and the revision are two entries of the file, and it may pair a
+        // revision that checks passwords without MD5 with a version whose keys need it.
+        let ciphers = [algorithm, string_algorithm, embedded_file_algorithm];
+        if dict.revision <= 4 || ciphers.iter().any(|cipher| cipher.makes_keys_with_md5()) {
+            let scheme = format!("Standard Security V={} R={}", dict.version, dict.revision);
+            ensure_keys_with_md5_may_be_read(&scheme)?;
         }
-
-        // FIPS / sovereign-compliance gate. PDF Standard Security
-        // R≤4 (ISO 32000-1 §7.6.3) hard-requires MD5 + RC4 (R=2/3)
-        // or MD5 + AES-128 (R=4) — MD5 is forbidden under FIPS
-        // 140-3 regardless of which symmetric cipher follows. We
-        // reject early so callers get a clear error rather than a
-        // panic deep inside the cipher path. An earlier report.
-        if !crate::crypto::active().is_legacy_allowed() && dict.revision <= 4 {
-            return Err(Error::InvalidPdf(format!(
-                "active CryptoProvider '{}' rejects PDF Standard Security R={} \
-                 (R≤4 requires MD5; FIPS 140-3 forbids MD5). \
-                 Re-encrypt the document at R=6 (AES-256) or build pdf_oxide \
-                 without the 'fips' feature so the default \
-                 'rust-crypto' provider stays active.",
-                crate::crypto::active().name(),
-                dict.revision
-            )));
-        }
-
-        // Runtime crypto-governance policy. Orthogonal to the
-        // provider: under the default `compat` policy this is a no-op
-        // (byte-stable); a `strict`/`fips-strict` policy can forbid
-        // reading legacy R≤4 (which fundamentally needs the MD5 KDF,
-        // ISO 32000-1 §7.6.3 Algorithm 2).
-        if dict.revision <= 4 {
-            crate::crypto::record_algorithm_use(crate::crypto::AlgorithmId::HashMd5);
-        }
-        if dict.revision <= 4
-            && !crate::crypto::active_policy()
-                .allows(crate::crypto::AlgorithmId::HashMd5, crate::crypto::AlgorithmUse::Read)
-        {
-            return Err(Error::InvalidPdf(format!(
-                "active crypto SecurityPolicy (mode={}) forbids opening PDF \
-                 Standard Security R={} (R≤4 requires MD5 key derivation, \
-                 denied for read). Set a 'compat' crypto policy to read \
-                 legacy-encrypted documents.",
-                crate::crypto::active_policy().mode().token(),
-                dict.revision
-            )));
+        super::ensure_key_hashes_allowed(dict.revision, crate::crypto::AlgorithmUse::Read)?;
+        for cipher in ciphers {
+            cipher.ensure_allowed(crate::crypto::AlgorithmUse::Read)?;
         }
 
         Ok(Self {
@@ -235,8 +231,14 @@ impl EncryptionHandler {
         } else {
             dict.key_length_bytes()
         };
-        let key =
-            super::pubsec::file_key(&plain[..20], &recipients, dict.encrypt_metadata, key_len);
+        let read = crate::crypto::AlgorithmUse::Read;
+        let key = super::pubsec::file_key(
+            &plain[..20],
+            &recipients,
+            dict.encrypt_metadata,
+            key_len,
+            read,
+        )?;
         // §7.6.4.3, Table 27: a filter a stream names in its /Crypt decode
         // parameters has one envelope of its own holding that stream's seed.
         // Its key is the digest of that seed and that envelope — no 0xFF
@@ -249,12 +251,21 @@ impl EncryptionHandler {
             };
             let opened = super::pubsec::open_envelope(envelope, certificate_der, private_key_der)?;
             let filter_key = opened.map(|plain| {
-                super::pubsec::file_key(&plain[..20], std::slice::from_ref(envelope), true, len)
+                let envelope = std::slice::from_ref(envelope);
+                super::pubsec::file_key(&plain[..20], envelope, true, len, read)
             });
-            filter_keys.insert(name.clone(), filter_key);
+            filter_keys.insert(name.clone(), filter_key.transpose()?);
         }
         let string_algorithm = dict.string_algorithm().unwrap_or(algorithm);
         let embedded_file_algorithm = dict.embedded_file_algorithm().unwrap_or(algorithm);
+        let ciphers = [algorithm, string_algorithm, embedded_file_algorithm];
+        if ciphers.iter().any(|cipher| cipher.makes_keys_with_md5()) {
+            let scheme = format!("public-key security V={}", dict.version);
+            ensure_keys_with_md5_may_be_read(&scheme)?;
+        }
+        for cipher in ciphers {
+            cipher.ensure_allowed(crate::crypto::AlgorithmUse::Read)?;
+        }
         Ok(Some(Self {
             dict,
             encryption_key: Some(key),
@@ -283,6 +294,12 @@ impl EncryptionHandler {
     /// is `/Identity` (§7.6.5), whatever the streams use.
     pub fn strings_are_plain(&self) -> bool {
         self.dict.strings_identity
+    }
+
+    /// Whether `/StmF` and `/StrF` encrypt alike, as [`Self::write_handler`] does.
+    pub(crate) fn encrypts_strings_as_streams(&self) -> bool {
+        self.algorithm == self.string_algorithm
+            && self.dict.streams_identity == self.dict.strings_identity
     }
 
     /// Whether metadata streams are encrypted (`/EncryptMetadata`, Table
@@ -396,6 +413,8 @@ impl EncryptionHandler {
             },
             None => self.encryption_key.as_ref().ok_or(Error::EncryptedPdf)?,
         };
+        // Asked here: the filters of single streams are not asked about when the file opens.
+        algorithm.ensure_cipher_allowed(crate::crypto::AlgorithmUse::Read)?;
         if algorithm == Algorithm::Rc4_128 {
             return super::rc4::rc4_crypt(key, data);
         }

@@ -28,6 +28,7 @@ fn span(text: &str, font: &str, widths: Vec<f32>, offsets: Vec<f32>) -> TextSpan
         render_mode: 3,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: -1.0,
         rtl_draw_logical: true,
         visual_order: true,
@@ -50,6 +51,7 @@ fn test_spans_held_flat_come_back_with_every_field_unchanged() {
         TextSpan {
             snap_shift: 3.92,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             ..span("2", "A", vec![], vec![])
         },
         TextSpan {
@@ -62,6 +64,10 @@ fn test_spans_held_flat_come_back_with_every_field_unchanged() {
                     rect: Rect::new(16.0, 705.9, 4.2, 7.56),
                     font_size: -0.0,
                 },
+            ],
+            past_pen: vec![
+                Rect::new(1.5, -0.0, 7.0, 9.0),
+                Rect::new(3.0, 4.0, 5.0, 6.0),
             ],
             ..span("Q3", "A", vec![], vec![])
         },

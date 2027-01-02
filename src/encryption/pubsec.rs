@@ -11,6 +11,7 @@
 //! RSA PKCS#1 v1.5; opening accepts AES-128 and AES-256 content (RC2 and
 //! Triple DES envelopes from older producers are refused by name).
 
+use crate::crypto::{AlgorithmId, AlgorithmUse};
 use crate::error::{Error, Result};
 use cms::cert::x509::Certificate;
 use cms::content_info::ContentInfo;
@@ -85,6 +86,7 @@ fn der_error(what: &str) -> impl Fn(der::Error) -> Error + '_ {
 /// `seed_and_permissions` (§7.6.4.3.2): a DER ContentInfo of EnvelopedData.
 pub(crate) fn envelope_for(certificate_der: &[u8], seed_and_permissions: &[u8]) -> Result<Vec<u8>> {
     use rsa::pkcs8::DecodePublicKey;
+    super::Algorithm::Aes256.ensure_allowed(AlgorithmUse::Write)?;
     let cert =
         Certificate::from_der(certificate_der).map_err(der_error("recipient certificate"))?;
     let spki = cert
@@ -215,9 +217,12 @@ pub(crate) fn open_envelope(
         .map_err(der_error("PubSec envelope IV"))?;
     let plain = match content.content_enc_alg.oid {
         AES_256_CBC => {
+            super::Algorithm::Aes256.ensure_allowed(AlgorithmUse::Read)?;
             super::aes::aes256_decrypt(&content_key, iv.as_bytes(), ciphertext.as_bytes())
         },
         AES_128_CBC => {
+            // The cipher alone: this key is not made with MD5.
+            super::Algorithm::Aes128.ensure_cipher_allowed(AlgorithmUse::Read)?;
             super::aes::aes128_decrypt(&content_key, iv.as_bytes(), ciphertext.as_bytes())
         },
         other => {
@@ -248,7 +253,14 @@ pub(crate) fn file_key(
     recipients: &[Vec<u8>],
     encrypt_metadata: bool,
     key_len: usize,
-) -> Vec<u8> {
+    use_: AlgorithmUse,
+) -> Result<Vec<u8>> {
+    let hash = if key_len == 32 {
+        AlgorithmId::HashSha256
+    } else {
+        AlgorithmId::HashSha1
+    };
+    crate::crypto::ensure_allowed(hash, use_)?;
     let mut input = seed[..20].to_vec();
     for r in recipients {
         input.extend_from_slice(r);
@@ -256,11 +268,11 @@ pub(crate) fn file_key(
     if !encrypt_metadata {
         input.extend_from_slice(&[0xFF; 4]);
     }
-    if key_len == 32 {
+    Ok(if key_len == 32 {
         use sha2::Digest;
         sha2::Sha256::digest(&input).to_vec()
     } else {
         use sha1::Digest;
         sha1::Sha1::digest(&input)[..key_len.min(20)].to_vec()
-    }
+    })
 }

@@ -350,3 +350,38 @@ fn test_long_markdown_line_is_laid_out_inside_the_right_margin() {
         assert_eq!(drawn, want, "{source:.20}");
     }
 }
+
+/// A row with fewer cells than the header stays as it is, and one with more is cut: a
+/// wide header before many short lines would else make a cell for each of its columns in
+/// every one of them.
+#[test]
+fn test_gfm_table_rows_are_not_filled_to_the_width_of_the_header() {
+    let header = "|a".repeat(300) + "|";
+    let separator = "|-".repeat(300) + "|";
+    let mut lines = vec![header.as_str(), separator.as_str()];
+    let long = "|x".repeat(301) + "|";
+    lines.extend(["|1|2|", "|3|", &long]);
+    let table = super::GfmTable::parse(&lines).expect("table");
+    let cells: Vec<usize> = table.rows.iter().map(Vec::len).collect();
+    assert_eq!(cells, [2, 1, 300]);
+}
+
+/// The labels of pages are read once, however many pages are asked for.
+#[test]
+fn test_the_label_of_each_page_is_read_from_labels_read_once() {
+    let pages = 20;
+    let source = Pdf::from_text(&"line\n\n".repeat(2000))
+        .unwrap()
+        .into_bytes();
+    let mut pdf = Pdf::from_bytes(source).expect("open");
+    let pages = pdf.page_count().expect("count").min(pages);
+    assert!(pages > 3);
+    crate::extractors::page_labels::EXTRACTS.with(|count| count.set(0));
+    let labels: Vec<String> = (0..pages)
+        .map(|page| pdf.page_label(page).expect("label"))
+        .collect();
+    let expected: Vec<String> = (1..=pages).map(|number| number.to_string()).collect();
+    assert_eq!(labels, expected);
+    let read = crate::extractors::page_labels::EXTRACTS.with(|count| count.get());
+    assert_eq!(read, 1);
+}

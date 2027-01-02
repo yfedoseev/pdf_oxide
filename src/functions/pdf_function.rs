@@ -6,10 +6,11 @@
 //! transforms of Separation and DeviceN colour spaces all evaluate through
 //! it, so every function type works on every path.
 
+use crate::cache::MutexExt;
 use crate::document::PdfDocument;
 use crate::object::Object;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Numeric coercion for `Object` (Integer or Real → f32; else 0).
 fn num(o: &Object) -> f32 {
@@ -50,11 +51,12 @@ pub(crate) enum PreparedFunction {
     Calculator(std::sync::Arc<crate::functions::Program>),
     /// An array of single-output functions, one entry each, prepared on its
     /// first evaluation.
-    Array(Vec<OnceLock<PreparedFunction>>),
-    /// A type 3 function's `/Functions`, one entry each, prepared on its
-    /// first evaluation: a stitched sampled or calculator function is decoded
-    /// or compiled once, and only when an input falls in its sub-domain.
-    Stitched(Vec<OnceLock<PreparedFunction>>),
+    Array(Vec<OnceLock<PreparedFunction>>, Room),
+    /// A type 3 function's arrays and pieces.
+    Stitched(Stitching),
+    /// A function that cannot be decoded or compiled, or that holds more,
+    /// with the functions in it, than [`MAX_PREPARED_BYTES`]: it has no value.
+    Unusable,
     /// Type 2, and anything unrecognised: nothing to hoist.
     Nothing,
 }
@@ -65,9 +67,8 @@ pub(crate) enum PreparedFunction {
 /// Preparation is keyed on the function object, never on the input point, which
 /// is exactly the property that makes reuse across evaluations sound: neither a
 /// decoded sample stream nor a compiled program depends on where it is
-/// evaluated. A failure to decode or compile is not fatal here — it yields
-/// [`PreparedFunction::Nothing`] and the evaluator falls back to its per-call
-/// path, which reports the error as it always did.
+/// evaluated. One that cannot be decoded or compiled is found so once, as
+/// [`PreparedFunction::Unusable`], and has no value at any point.
 ///
 /// The members of an array or a stitching function are prepared on their
 /// first evaluation rather than here. A stitching function may list many
@@ -76,33 +77,251 @@ pub(crate) enum PreparedFunction {
 /// its inputs fall in. Lazily, each piece is decoded at most once and only if
 /// it is used.
 pub(crate) fn prepare_function(func: &Object, doc: &PdfDocument) -> PreparedFunction {
-    fn unprepared(n: usize) -> Vec<OnceLock<PreparedFunction>> {
-        (0..n).map(|_| OnceLock::new()).collect()
+    prepare_within(func, doc, &Room::default())
+}
+
+/// The most bytes one function keeps prepared, with every function in it, or
+/// all the tint transforms kept in one cache: a page's when it is rendered, a
+/// document's when its text is read. A piece that several stitching functions
+/// name is prepared for each of them.
+const MAX_PREPARED_BYTES: usize = 256 * 1024 * 1024;
+
+/// The bytes still free for the functions that are kept together, of
+/// [`MAX_PREPARED_BYTES`] unless another number is given.
+#[derive(Clone)]
+pub(crate) struct Room {
+    all: usize,
+    left: Arc<Mutex<usize>>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self::of(MAX_PREPARED_BYTES)
     }
+}
+
+impl Room {
+    pub(crate) fn of(bytes: usize) -> Self {
+        Self {
+            all: bytes,
+            left: Arc::new(Mutex::new(bytes)),
+        }
+    }
+
+    /// Frees all of it: nothing of what took it is kept any more.
+    #[cfg_attr(not(feature = "rendering"), allow(dead_code))] // with the cache it is for
+    pub(crate) fn empty(&self) {
+        *self.left.lock_or_recover() = self.all;
+    }
+
+    pub(crate) fn is_spent(&self) -> bool {
+        *self.left.lock_or_recover() == 0
+    }
+
+    /// Takes `bytes`; `false`, and says so, when they are more than is left.
+    pub(crate) fn take(&self, bytes: usize) -> bool {
+        let mut left = self.left.lock_or_recover();
+        let rest = left.checked_sub(bytes);
+        *left = rest.unwrap_or(0);
+        drop(left);
+        let taken = rest.is_some();
+        if !taken {
+            report_malformed_function(&format!(
+                "the functions, or the graphics states, kept together hold more than \
+                 {} bytes",
+                self.all
+            ));
+        }
+        taken
+    }
+}
+
+fn unprepared(n: usize) -> Vec<OnceLock<PreparedFunction>> {
+    (0..n).map(|_| OnceLock::new()).collect()
+}
+
+/// [`prepare_within`] for the function that `value` is or refers to.
+pub(crate) fn prepare_named(value: &Object, doc: &PdfDocument, room: &Room) -> PreparedFunction {
+    match doc.resolve_in_the_clear(value) {
+        Ok(function) => prepare_within(&function, doc, room),
+        Err(e) => {
+            report_malformed_function(&e.to_string());
+            PreparedFunction::Unusable
+        },
+    }
+}
+
+/// Prepares `func`, a function whose stream is in the clear
+/// ([`PdfDocument::resolve_in_the_clear`]).
+pub(crate) fn prepare_within(func: &Object, doc: &PdfDocument, room: &Room) -> PreparedFunction {
     if let Object::Array(arr) = func {
-        return PreparedFunction::Array(unprepared(arr.len()));
+        // A longer array is refused when it is evaluated.
+        let members = unprepared(arr.len().min(MAX_FUNCTION_COMPONENTS));
+        return PreparedFunction::Array(members, room.clone());
     }
     let Some(dict) = func.as_dict() else {
         return PreparedFunction::Nothing;
     };
     match dict_int(dict, "FunctionType", doc) {
-        Some(0) => match func.decode_stream_data() {
-            Ok(bytes) => PreparedFunction::Sampled(bytes),
-            Err(_) => PreparedFunction::Nothing,
+        // Each piece of a stitching function may be one that fails.
+        Some(0 | 4) if room.is_spent() => PreparedFunction::Unusable,
+        Some(0) => match decode_within(func, room) {
+            Some(bytes) => PreparedFunction::Sampled(bytes),
+            None => PreparedFunction::Unusable,
         },
-        Some(4) => match func
-            .decode_stream_data()
-            .ok()
-            .and_then(|bytes| crate::functions::Program::compile(&bytes).ok())
+        Some(4) => match decode_within(func, room)
+            .and_then(|bytes| {
+                crate::functions::Program::compile(&bytes)
+                    .inspect_err(|e| report_malformed_function(&e.to_string()))
+                    .ok()
+            })
+            .filter(|program| room.take(program.heap_bytes()))
         {
-            Some(program) => PreparedFunction::Calculator(std::sync::Arc::new(program)),
-            None => PreparedFunction::Nothing,
+            Some(program) => PreparedFunction::Calculator(Arc::new(program)),
+            None => PreparedFunction::Unusable,
         },
-        Some(3) => match dict_array(dict, "Functions", doc) {
-            Some(functions) => PreparedFunction::Stitched(unprepared(functions.len())),
-            None => PreparedFunction::Nothing,
+        Some(3) if has_usable_lengths(dict, doc, 3) => match Stitching::of(dict, doc, room) {
+            Some(stitching) if room.take(stitching.heap_bytes()) => {
+                PreparedFunction::Stitched(stitching)
+            },
+            _ => PreparedFunction::Unusable,
         },
         _ => PreparedFunction::Nothing,
+    }
+}
+
+/// The data of the stream `func`, if there is `room` for what decoding it
+/// costs, which is also taken when it fails.
+fn decode_within(func: &Object, room: &Room) -> Option<Vec<u8>> {
+    let before = crate::decoders::bytes_decoded();
+    let data = func
+        .decode_stream_data()
+        .inspect_err(|e| report_malformed_function(&e.to_string()))
+        .ok();
+    let cost = usize::try_from(crate::decoders::bytes_decoded() - before).unwrap_or(usize::MAX);
+    let length = data.as_ref().map_or(0, Vec::len);
+    if room.take(cost.max(length)) {
+        data
+    } else {
+        None
+    }
+}
+
+/// A stitching function (§7.10.4) with its arrays read: each has an element
+/// for every piece, and a shading evaluates the function at every point.
+pub(crate) struct Stitching {
+    /// The subfunctions, each a reference or the function itself.
+    functions: Vec<Object>,
+    domain: [f32; 2],
+    /// Where the pieces but the first begin.
+    bounds: Vec<f32>,
+    /// For each of `bounds`, the largest up to there: they need not ascend in
+    /// a damaged file, and a piece is the first whose end is past the input.
+    ends: Vec<f32>,
+    encode: Vec<f32>,
+    range: Vec<f32>,
+    /// Each subfunction, prepared on its first evaluation: a sampled or
+    /// calculator one is decoded or compiled once, and only when an input
+    /// falls in its subdomain.
+    pub(crate) entries: Vec<OnceLock<PreparedFunction>>,
+    /// For each piece, the first that names the same function: it is prepared
+    /// there for all of them.
+    first: Vec<usize>,
+    room: Room,
+}
+
+impl Stitching {
+    fn of(dict: &HashMap<String, Object>, doc: &PdfDocument, room: &Room) -> Option<Self> {
+        crate::work::add(crate::work::Work::StitchingReads, 1);
+        let functions = dict_array(dict, "Functions", doc)?;
+        if functions.is_empty() {
+            return None;
+        }
+        let domain = dict_nums(dict, "Domain", doc)?;
+        let domain = [*domain.first()?, *domain.get(1)?];
+        // Table 39: the subdomains run upward from Domain0 through the bounds
+        // to Domain1. A domain whose ends are reversed or not finite orders
+        // none.
+        if !(domain[0].is_finite() && domain[1].is_finite() && domain[0] <= domain[1]) {
+            return None;
+        }
+        // Table 39: k subfunctions have k − 1 bounds. With fewer the domain
+        // cannot be divided among them and the function is refused; bounds
+        // past the k − 1 are not read.
+        let mut bounds = dict_nums(dict, "Bounds", doc).unwrap_or_default();
+        if bounds.len() + 1 < functions.len() {
+            report_malformed_function(
+                "a stitching function has fewer /Bounds than its /Functions need",
+            );
+            return None;
+        }
+        bounds.truncate(functions.len() - 1);
+        let ends = bounds
+            .iter()
+            .scan(f32::NEG_INFINITY, |largest, &bound| {
+                *largest = if bound.is_nan() {
+                    f32::INFINITY
+                } else {
+                    largest.max(bound)
+                };
+                Some(*largest)
+            })
+            .collect();
+        let mut named = HashMap::new();
+        let first = functions
+            .iter()
+            .enumerate()
+            .map(|(k, function)| match function.as_reference() {
+                Some(r) => *named.entry(r).or_insert(k),
+                None => k,
+            })
+            .collect();
+        Some(Self {
+            entries: unprepared(functions.len()),
+            first,
+            encode: dict_nums(dict, "Encode", doc).unwrap_or_default(),
+            range: dict_nums(dict, "Range", doc).unwrap_or_default(),
+            functions,
+            domain,
+            bounds,
+            ends,
+            room: room.clone(),
+        })
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let numbers = self.bounds.len() + self.ends.len() + self.encode.len() + self.range.len();
+        self.functions.iter().map(Object::deep_size).sum::<usize>()
+            + std::mem::size_of_val(self.entries.as_slice())
+            + std::mem::size_of_val(self.first.as_slice())
+            + numbers * std::mem::size_of::<f32>()
+    }
+
+    /// Selects the subfunction whose subdomain contains `x`, maps `x` through
+    /// `/Encode` and evaluates it.
+    fn eval(&self, doc: &PdfDocument, x: f32, depth: usize) -> Option<Vec<f32>> {
+        let [d0, d1] = self.domain;
+        let xc = x.clamp(d0, d1);
+        let k = self.ends.partition_point(|&end| xc >= end);
+        // The subdomain [lo, hi) of piece k.
+        let lo = if k == 0 { d0 } else { self.bounds[k - 1] };
+        let hi = self.bounds.get(k).copied().unwrap_or(d1);
+        let (e0, e1) = (
+            self.encode.get(2 * k).copied().unwrap_or(0.0),
+            self.encode.get(2 * k + 1).copied().unwrap_or(1.0),
+        );
+        let xe = if (hi - lo).abs() < f32::EPSILON {
+            e0
+        } else {
+            e0 + (xc - lo) * (e1 - e0) / (hi - lo)
+        };
+        let sub = doc.resolve_shared(&self.functions[k]).ok()?;
+        let prepared = self.entries[self.first[k]]
+            .get_or_init(|| prepare_named(&self.functions[k], doc, &self.room));
+        let mut out = eval_pdf_function_at_depth(&sub, doc, &[xe], prepared, depth + 1)?;
+        // §7.10.1: a function's outputs are clipped to its own /Range too.
+        crate::functions::clip_to_bounds(&mut out, &self.range);
+        Some(out)
     }
 }
 
@@ -129,6 +348,50 @@ pub(crate) fn prepare_function(func: &Object, doc: &PdfDocument) -> PreparedFunc
 /// `resolution::color` uses this same bound, so a function one path evaluates
 /// is not refused by the other.
 pub(crate) const MAX_FUNCTION_DEPTH: usize = 8;
+
+/// The most inputs, and the most outputs, a function may have: a colour has at
+/// most 32 components (Annex C, Table C.1), and no function of a file gives or
+/// takes more. Every evaluation costs the outputs it computes, and a shading
+/// or a page evaluates a function many thousand times.
+const MAX_FUNCTION_COMPONENTS: usize = 32;
+
+/// The most pieces of a stitching function (§7.10.4). An evaluation with none
+/// prepared reads its arrays. This limit is ours; gradients have a few dozen.
+const MAX_STITCHED_FUNCTIONS: usize = 4096;
+
+/// Whether the arrays of a function of type `ftype` are as long as the
+/// function can use, told from their lengths alone; says so when not.
+fn has_usable_lengths(dict: &HashMap<String, Object>, doc: &PdfDocument, ftype: i64) -> bool {
+    let most_of = |key: &str| match key {
+        "C0" | "C1" | "Size" => MAX_FUNCTION_COMPONENTS,
+        "Functions" | "Bounds" => MAX_STITCHED_FUNCTIONS,
+        "Encode" if ftype == 3 => 2 * MAX_STITCHED_FUNCTIONS,
+        _ => 2 * MAX_FUNCTION_COMPONENTS,
+    };
+    let keys = [
+        "Domain",
+        "Range",
+        "C0",
+        "C1",
+        "Size",
+        "Encode",
+        "Decode",
+        "Functions",
+        "Bounds",
+    ];
+    let too_long = keys.into_iter().find(|key| {
+        dict.get(*key)
+            .and_then(|v| doc.resolve_shared(v).ok()?.as_array().map(|a| a.len()))
+            .is_some_and(|len| len > most_of(key))
+    });
+    if let Some(key) = too_long {
+        report_malformed_function(&format!(
+            "the /{key} of a function has more than {} elements",
+            most_of(key)
+        ));
+    }
+    too_long.is_none()
+}
 
 pub(crate) fn eval_pdf_function(
     func: &Object,
@@ -158,16 +421,25 @@ fn eval_pdf_function_at_depth(
             return None;
         }
         // An array of n single-output functions, one per colour component.
-        let entries = match prepared {
-            PreparedFunction::Array(entries) if entries.len() == arr.len() => &entries[..],
-            _ => &[],
+        if arr.len() > MAX_FUNCTION_COMPONENTS {
+            report_malformed_function(&format!(
+                "an array of more than {MAX_FUNCTION_COMPONENTS} functions stands where one for \
+                 each colour component is asked for"
+            ));
+            return None;
+        }
+        let (entries, room) = match prepared {
+            PreparedFunction::Array(entries, room) if entries.len() == arr.len() => {
+                (&entries[..], Some(room))
+            },
+            _ => (&[][..], None),
         };
         let mut out = Vec::with_capacity(arr.len());
         for (i, f) in arr.iter().enumerate() {
-            let resolved = doc.resolve_object(f).ok()?;
-            let entry = match entries.get(i) {
-                Some(lazy) => lazy.get_or_init(|| prepare_function(&resolved, doc)),
-                None => &PreparedFunction::Nothing,
+            let resolved = doc.resolve_shared(f).ok()?;
+            let entry = match (entries.get(i), room) {
+                (Some(lazy), Some(room)) => lazy.get_or_init(|| prepare_named(f, doc, room)),
+                _ => &PreparedFunction::Nothing,
             };
             let mut r = eval_pdf_function_at_depth(&resolved, doc, inputs, entry, depth + 1)?;
             out.append(&mut r);
@@ -180,6 +452,13 @@ fn eval_pdf_function_at_depth(
         report_undefined_function(None);
         return None;
     };
+    // The arrays of a prepared stitching function were looked at then.
+    if matches!(prepared, PreparedFunction::Unusable)
+        || !(matches!(prepared, PreparedFunction::Stitched(_))
+            || has_usable_lengths(dict, doc, ftype))
+    {
+        return None;
+    }
     // §7.10.1: "If an input value is outside the function's domain, it shall
     // be clipped to the nearest valid value", for every function type. A
     // stitching function's /Encode can map its sub-domain outside the
@@ -200,7 +479,13 @@ fn eval_pdf_function_at_depth(
     };
     match ftype {
         2 => eval_type2(dict, doc, inputs),
-        3 => eval_type3(dict, doc, inputs, prepared, depth),
+        3 => {
+            let x = *inputs.first()?;
+            match prepared {
+                PreparedFunction::Stitched(stitching) => stitching.eval(doc, x, depth),
+                _ => Stitching::of(dict, doc, &Room::of(MAX_PREPARED_BYTES))?.eval(doc, x, depth),
+            }
+        },
         0 => match prepared {
             PreparedFunction::Sampled(bytes) => eval_type0(bytes, dict, doc, inputs),
             // No prepared stream: a caller without a prepared tree. It
@@ -255,9 +540,15 @@ fn report_malformed_function(what: &str) {
 /// A scalar entry of a function dictionary, an indirect reference resolved
 /// (§7.3.10: any object may be one, with the same meaning as the direct one).
 fn dict_scalar(dict: &HashMap<String, Object>, key: &str, doc: &PdfDocument) -> Option<Object> {
-    match dict.get(key)? {
-        v @ Object::Reference(_) => doc.resolve_object(v).ok(),
-        v => Some(v.clone()),
+    Some(number_or_null(&*doc.resolve_shared(dict.get(key)?).ok()?))
+}
+
+/// `object` if it is a number, and `null` for any other: these are read at every
+/// evaluation, and what is no number may be of any size.
+fn number_or_null(object: &Object) -> Object {
+    match object {
+        Object::Integer(_) | Object::Real(_) => object.clone(),
+        _ => Object::Null,
     }
 }
 
@@ -273,24 +564,46 @@ fn dict_int(dict: &HashMap<String, Object>, key: &str, doc: &PdfDocument) -> Opt
 /// not resolve reads as `null`, which no numeric entry accepts (see
 /// [`dict_nums`]), rather than as a number it does not hold.
 fn dict_array(dict: &HashMap<String, Object>, key: &str, doc: &PdfDocument) -> Option<Vec<Object>> {
-    let v = dict.get(key)?;
-    let items = match v {
-        Object::Array(a) => a.clone(),
-        Object::Reference(_) => doc.resolve_object(v).ok()?.as_array()?.to_vec(),
-        _ => return None,
-    };
+    let value = doc.resolve_shared(dict.get(key)?).ok()?;
+    let items = value.as_array()?;
     if key == "Functions" {
-        return Some(items);
+        return Some(items.to_vec());
     }
-    Some(
-        items
-            .into_iter()
-            .map(|item| match item {
-                Object::Reference(_) => doc.resolve_object(&item).unwrap_or(Object::Null),
-                other => other,
-            })
+    Some(numbers_or_null(items, doc))
+}
+
+fn numbers_or_null(items: &[Object], doc: &PdfDocument) -> Vec<Object> {
+    let number = |item| {
+        doc.resolve_shared(item)
+            .map_or(Object::Null, |item| number_or_null(&item))
+    };
+    items.iter().map(number).collect()
+}
+
+/// The entries of an exponential function (§7.10.3, Table 40) without any other, each read
+/// through its references; `None` when `func` is of another type. It is small whatever the
+/// file holds.
+#[cfg_attr(not(feature = "rendering"), allow(dead_code))] // for shadings
+pub(crate) fn exponential_entries(func: &Object, doc: &PdfDocument) -> Option<Object> {
+    let dict = func.as_dict()?;
+    if dict_int(dict, "FunctionType", doc) != Some(2) {
+        return None;
+    }
+    // The longest is a /Range; one more number still shows as too many.
+    let array = |key: &str| {
+        let value = doc.resolve_shared(dict.get(key)?).ok()?;
+        let items = value.as_array()?;
+        let items = &items[..items.len().min(2 * MAX_FUNCTION_COMPONENTS + 1)];
+        Some(Object::Array(numbers_or_null(items, doc)))
+    };
+    let arrays = ["Domain", "Range", "C0", "C1"].map(|key| (key, array(key)));
+    let scalars = ["FunctionType", "N"].map(|key| (key, dict_scalar(dict, key, doc)));
+    let stated = arrays.into_iter().chain(scalars);
+    Some(Object::Dictionary(
+        stated
+            .filter_map(|(key, value)| Some((key.to_string(), value?)))
             .collect(),
-    )
+    ))
 }
 
 /// The numeric elements of [`dict_array`], for the many entries that are arrays
@@ -308,6 +621,33 @@ fn dict_nums(dict: &HashMap<String, Object>, key: &str, doc: &PdfDocument) -> Op
                 .or_else(|| o.as_integer().map(|i| i as f32))
         })
         .collect()
+}
+
+/// The first `most` numbers of an array, read through references; none when one of them is no
+/// number.
+#[cfg_attr(not(feature = "rendering"), allow(dead_code))] // shading breakpoints
+fn first_numbers(
+    dict: &HashMap<String, Object>,
+    key: &str,
+    doc: &PdfDocument,
+    most: usize,
+) -> Vec<f64> {
+    let Some(stated) = dict
+        .get(key)
+        .and_then(|value| doc.resolve_shared(value).ok())
+    else {
+        return Vec::new();
+    };
+    let items = stated.as_array().map_or(&[][..], Vec::as_slice);
+    let read = &items[..items.len().min(most)];
+    crate::work::add(crate::work::Work::BreakpointNumbers, read.len());
+    let number = |item: Object| match item {
+        Object::Integer(value) => Some(f64::from(value as f32)),
+        Object::Real(value) => Some(f64::from(value as f32)),
+        _ => None,
+    };
+    let numbers: Option<Vec<f64>> = numbers_or_null(read, doc).into_iter().map(number).collect();
+    numbers.unwrap_or_default()
 }
 
 /// [`pairs`] for an entry that may be an indirect reference (§7.3.10).
@@ -354,71 +694,6 @@ pub(crate) fn eval_type2(
     Some(out)
 }
 
-/// Type 3 stitching: select the sub-function whose sub-domain contains the
-/// input, remap the input through `/Encode`, and evaluate it.
-fn eval_type3(
-    dict: &HashMap<String, Object>,
-    doc: &PdfDocument,
-    inputs: &[f32],
-    prepared: &PreparedFunction,
-    depth: usize,
-) -> Option<Vec<f32>> {
-    let x = *inputs.first()?;
-    let funcs = dict_array(dict, "Functions", doc)?;
-    if funcs.is_empty() {
-        return None;
-    }
-    let domain = dict_nums(dict, "Domain", doc)?;
-    let (d0, d1) = (*domain.first()?, *domain.get(1)?);
-    // Table 39: the subdomains run upward from Domain0 through the bounds to
-    // Domain1. A domain whose ends are reversed or not finite orders none.
-    if !(d0.is_finite() && d1.is_finite() && d0 <= d1) {
-        return None;
-    }
-    // Table 39: k subfunctions have k − 1 bounds. With fewer the domain
-    // cannot be divided among them and the function is refused; bounds past
-    // the k − 1 are not read, as MuPDF reads them.
-    let mut bounds: Vec<f32> = dict_nums(dict, "Bounds", doc).unwrap_or_default();
-    if bounds.len() + 1 < funcs.len() {
-        report_malformed_function(
-            "a stitching function has fewer /Bounds than its /Functions need",
-        );
-        return None;
-    }
-    bounds.truncate(funcs.len() - 1);
-    let encode: Vec<f32> = dict_nums(dict, "Encode", doc).unwrap_or_default();
-
-    let xc = x.clamp(d0, d1);
-    // Find the sub-function index `k`.
-    let mut k = 0usize;
-    while k < bounds.len() && xc >= bounds[k] {
-        k += 1;
-    }
-    // Sub-domain [lo, hi) for segment k.
-    let lo = if k == 0 { d0 } else { bounds[k - 1] };
-    let hi = if k < bounds.len() { bounds[k] } else { d1 };
-    let (e0, e1) = (
-        encode.get(2 * k).copied().unwrap_or(0.0),
-        encode.get(2 * k + 1).copied().unwrap_or(1.0),
-    );
-    let xe = if (hi - lo).abs() < f32::EPSILON {
-        e0
-    } else {
-        e0 + (xc - lo) * (e1 - e0) / (hi - lo)
-    };
-    let sub = doc.resolve_object(&funcs[k]).ok()?;
-    let sub_prepared = match prepared {
-        PreparedFunction::Stitched(entries) if entries.len() == funcs.len() => {
-            entries[k].get_or_init(|| prepare_function(&sub, doc))
-        },
-        _ => &PreparedFunction::Nothing,
-    };
-    let mut out = eval_pdf_function_at_depth(&sub, doc, &[xe], sub_prepared, depth + 1)?;
-    // §7.10.1: a function's outputs are clipped to its own /Range too.
-    crate::functions::clip_to_bounds(&mut out, &dict_nums(dict, "Range", doc).unwrap_or_default());
-    Some(out)
-}
-
 /// x^N for a Type 2 function (Table 40). With an integer N, x may be
 /// negative and the power is the ordinary one — an even N gives a positive
 /// value. A non-integer N admits only non-negative x, so a negative x is
@@ -437,15 +712,17 @@ pub(crate) fn type2_power(x: f32, n: f32) -> f32 {
     }
 }
 
-/// How many function objects [`stitching_breakpoints`] visits before it stops.
+/// How many function objects, and pieces of them, [`stitching_breakpoints`] visits before it
+/// stops.
 /// A stitching function may name the same subfunction many times over, and
 /// nested that compounds; this bounds the walk the way `MAX_FUNCTION_DEPTH`
 /// bounds the evaluation.
 #[cfg_attr(not(feature = "rendering"), allow(dead_code))] // shading breakpoints
-const MAX_BREAKPOINT_VISITS: usize = 4096;
+const MAX_BREAKPOINT_VISITS: usize = 16 * MAX_STITCHED_FUNCTIONS;
 
 /// The inputs strictly inside `(a, b)` at which a one-input function changes
-/// from one stitching piece to the next, sorted and without repeats.
+/// from one stitching piece to the next, sorted and without repeats, and how many functions
+/// and pieces were looked at to find them.
 ///
 /// ISO 32000-1:2008 §7.10.4 (Table 39) splits a type 3 function's domain at
 /// its `/Bounds` into subdomains that each run their own subfunction, so the
@@ -460,14 +737,18 @@ const MAX_BREAKPOINT_VISITS: usize = 4096;
 /// unevenly, shifts one colour's share of the ramp at the expense of the
 /// other's.
 #[cfg_attr(not(feature = "rendering"), allow(dead_code))] // shading breakpoints
-pub(crate) fn stitching_breakpoints(func: &Object, doc: &PdfDocument, a: f64, b: f64) -> Vec<f64> {
+pub(crate) fn stitching_breakpoints(
+    func: &Object,
+    doc: &PdfDocument,
+    (a, b): (f64, f64),
+) -> (Vec<f64>, usize) {
     let mut out = Vec::new();
     let mut visits = MAX_BREAKPOINT_VISITS;
     collect_breakpoints(func, doc, a, b, 0, &mut visits, &mut out);
     out.retain(|x| x.is_finite() && *x > a && *x < b);
     out.sort_by(f64::total_cmp);
     out.dedup();
-    out
+    (out, MAX_BREAKPOINT_VISITS - visits)
 }
 
 /// Whether `[a, b]` spans more than a point; false when either end is NaN.
@@ -491,8 +772,12 @@ fn collect_breakpoints(
     }
     *visits -= 1;
     if let Object::Array(arr) = func {
+        // As evaluation takes one: at the top, and of no more than these.
+        if depth > 0 || arr.len() > MAX_FUNCTION_COMPONENTS {
+            return;
+        }
         for f in arr {
-            if let Ok(resolved) = doc.resolve_object(f) {
+            if let Ok(resolved) = doc.resolve_shared(f) {
                 collect_breakpoints(&resolved, doc, a, b, depth + 1, visits, out);
             }
         }
@@ -501,10 +786,13 @@ fn collect_breakpoints(
     let Some(dict) = func.as_dict() else {
         return;
     };
-    if dict_int(dict, "FunctionType", doc) != Some(3) {
+    if dict_int(dict, "FunctionType", doc) != Some(3) || !has_usable_lengths(dict, doc, 3) {
         return;
     }
-    let Some(funcs) = dict_array(dict, "Functions", doc) else {
+    let stated = dict
+        .get("Functions")
+        .and_then(|functions| doc.resolve_shared(functions).ok());
+    let Some(funcs) = stated.as_deref().and_then(Object::as_array) else {
         return;
     };
     let Some(domain) = dict_nums(dict, "Domain", doc) else {
@@ -520,23 +808,17 @@ fn collect_breakpoints(
     if !has_width(a, b) || funcs.is_empty() {
         return;
     }
-    let mut bounds: Vec<f64> = dict_nums(dict, "Bounds", doc)
-        .unwrap_or_default()
-        .into_iter()
-        .map(f64::from)
-        .collect();
-    // As `eval_type3` reads them: the first k − 1 bounds of k subfunctions,
+    // Of each array no more is read than the pieces use, so that reading them costs as much
+    // as there are pieces.
+    *visits = visits.saturating_sub(funcs.len());
+    // As `Stitching` reads them: the first k − 1 bounds of k subfunctions,
     // and no pieces at all with fewer.
+    let bounds = first_numbers(dict, "Bounds", doc, funcs.len() - 1);
     if bounds.len() + 1 < funcs.len() {
         return;
     }
-    bounds.truncate(funcs.len() - 1);
-    let encode: Vec<f64> = dict_nums(dict, "Encode", doc)
-        .unwrap_or_default()
-        .into_iter()
-        .map(f64::from)
-        .collect();
-    // The pieces `eval_type3` can select: one per bound plus one, never more
+    let encode = first_numbers(dict, "Encode", doc, 2 * funcs.len());
+    // The pieces `Stitching` can select: one per bound plus one, never more
     // than there are subfunctions.
     let pieces = (bounds.len() + 1).min(funcs.len());
     for k in 0..pieces {
@@ -557,7 +839,7 @@ fn collect_breakpoints(
         let to_sub = |x: f64| e0 + (x - lo) * (e1 - e0) / (hi - lo);
         let from_sub = |u: f64| lo + (u - e0) * (hi - lo) / (e1 - e0);
         let (ua, ub) = (to_sub(pa), to_sub(pb));
-        let Ok(sub) = doc.resolve_object(&funcs[k]) else {
+        let Ok(sub) = doc.resolve_shared(&funcs[k]) else {
             continue;
         };
         let mut inner = Vec::new();

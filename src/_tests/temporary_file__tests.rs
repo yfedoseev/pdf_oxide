@@ -55,3 +55,54 @@ fn test_only_the_owner_reads_the_temporary_while_it_is_written() {
     assert_eq!(mode(&path), mode(&ordinary));
     assert_eq!(names_in(dir.path()), ["new.pdf", "ordinary"]);
 }
+
+/// Saving to `/dev/null` leaves it there. The link stands for it here, which a test that
+/// fails may replace.
+#[cfg(unix)]
+#[test]
+fn test_a_device_is_written_to_and_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.pdf");
+    std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+    write_through_temporary(&path, |writer| Ok(writer.write_all(b"content")?)).unwrap();
+    assert_eq!(std::fs::read_link(&path).unwrap(), Path::new("/dev/null"));
+    assert_eq!(names_in(dir.path()), ["out.pdf"]);
+}
+
+/// Saving to a pipe gives its reader all that is written, by a writer that asks where it is.
+#[cfg(unix)]
+#[test]
+fn test_a_pipe_is_written_to_and_not_replaced() {
+    use std::os::unix::fs::FileTypeExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    let read = std::thread::spawn({
+        let path = path.clone();
+        move || std::fs::read(path).unwrap()
+    });
+    let content = vec![b'x'; 200_000];
+    write_through_temporary(&path, |writer| {
+        writer.write_all(&content)?;
+        assert_eq!(std::io::Seek::stream_position(writer)?, 200_000);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read.join().unwrap(), content);
+    assert!(std::fs::metadata(&path).unwrap().file_type().is_fifo());
+}
+
+/// What was a device when it was looked at, and is a file by the time it is opened, is left
+/// as it is.
+#[test]
+fn test_a_file_put_in_the_place_of_a_device_is_not_written_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.pdf");
+    std::fs::write(&path, "what was there").unwrap();
+    let refused = write_to_device(&path, |writer| Ok(writer.write_all(b"new")?)).unwrap_err();
+    let expected =
+        format!("IO error: {} was replaced by a file while it was written", path.display());
+    assert_eq!(refused.to_string(), expected);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "what was there");
+}

@@ -103,8 +103,10 @@ fn test_a_move_back_from_before_the_start_ends_the_run() {
 fn test_letters_set_backwards_by_the_spacing_stay_one_run() {
     let kerned = span_places("BT /F1 10 Tf -8 Tc 200 150 Td [(A)50(B)50(C)50(D)] TJ ET");
     let plain = span_places("BT /F1 10 Tf -8 Tc 200 150 Td (ABCD) Tj ET");
+    // Letters that take hardly more room than one of them are a pile, whose box begins where
+    // the run does. Set farther apart, the box begins at the glyph farthest to the left.
     assert_eq!(plain, [("ABCD".to_string(), 200)]);
-    assert_eq!(kerned, plain);
+    assert_eq!(kerned, [("ABCD".to_string(), 195)]);
 }
 
 /// A negative font size turns the direction of writing round: the text goes

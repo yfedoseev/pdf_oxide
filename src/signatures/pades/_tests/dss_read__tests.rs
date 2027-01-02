@@ -115,3 +115,65 @@ fn test_vri_entries_come_out_in_digest_order() {
         assert_eq!(parse(), vec!["A1A1", "B2B2", "C3C3", "D4D4", "E5E5"]);
     }
 }
+
+/// A store in which each of `keys` `/VRI` entries names one entry with a
+/// certificate of `size` bytes.
+fn shared_entry(keys: usize, size: usize) -> Option<DocumentSecurityStore> {
+    let objects = HashMap::from([
+        (1, Arc::new(dict(&[("Cert", Object::Array(vec![refr(2)]))]))),
+        (2, Arc::new(stream(&vec![b'c'; size]))),
+    ]);
+    let load = |r: ObjectRef| objects.get(&r.id).cloned();
+    let vri = (0..keys)
+        .map(|key| (format!("{key:040X}"), refr(1)))
+        .collect();
+    StoreReader::of(&load).store(&dict(&[("VRI", Object::Dictionary(vri))]))
+}
+
+/// Every key has its own copy of what its entry names, so what the copies come to
+/// is bounded, and a store past the bound is refused, not cut.
+#[test]
+fn test_a_store_whose_entries_share_more_than_it_may_hold_is_refused() {
+    let store = shared_entry(7, MAX_STORE_BYTES / 8).expect("within the limit");
+    assert_eq!(store.vri.len(), 7);
+    assert!(store
+        .vri
+        .iter()
+        .all(|entry| entry.certificates == [vec![b'c'; MAX_STORE_BYTES / 8]]));
+    assert_eq!(shared_entry(9, MAX_STORE_BYTES / 8), None);
+}
+
+/// A stream that cannot be decoded is tried once, however often it is listed.
+#[test]
+fn test_a_stream_that_cannot_be_read_is_loaded_once() {
+    let broken = Object::Stream {
+        dict: HashMap::from([("Filter".to_string(), Object::Name("NoSuchFilter".into()))]),
+        data: b"x".to_vec().into(),
+    };
+    let loads = std::cell::Cell::new(0);
+    let resolve = |_: ObjectRef| {
+        loads.set(loads.get() + 1);
+        Some(broken.clone())
+    };
+    let listed = Object::Array(vec![refr(10); 1000]);
+    let store = parse_dss(&dict(&[("Certs", listed.clone()), ("CRLs", listed)]), &resolve);
+    assert!(store.is_empty());
+    assert_eq!(loads.get(), 1);
+}
+
+/// The arrays may be objects of their own, as any value may (§7.3.10).
+#[test]
+fn test_lists_that_are_objects_of_their_own_are_read() {
+    let objects = HashMap::from([
+        (10, stream(b"CERT")),
+        (11, Object::Array(vec![refr(10)])),
+        (12, dict(&[("ABCD", refr(13))])),
+        (13, dict(&[("Cert", refr(11)), ("CRL", refr(11))])),
+    ]);
+    let resolve = |r: ObjectRef| objects.get(&r.id).cloned();
+    let store = parse_dss(&dict(&[("Certs", refr(11)), ("VRI", refr(12))]), &resolve);
+    assert_eq!(store.certificates, [b"CERT"]);
+    assert_eq!(store.vri.len(), 1);
+    assert_eq!(store.vri[0].certificates, [b"CERT"]);
+    assert_eq!(store.vri[0].crls, [b"CERT"]);
+}

@@ -5,7 +5,10 @@
 
 use crate::document::{PdfDocument, Resolved};
 use crate::error::{Error, Result};
+use crate::extractors::warnings::{Warning, WarningCategory};
+use crate::limits::Allowance;
 use crate::object::{Object, ObjectRef};
+use crate::text_string::decode_within;
 use std::sync::Arc;
 
 /// A form field extracted from a PDF AcroForm.
@@ -257,6 +260,31 @@ pub struct FormExtractor;
 const MAX_FIELD_DEPTH: usize = 64;
 /// The most field-tree nodes one read of a document's fields visits.
 const MAX_FIELD_NODES: usize = 1 << 20;
+/// The most bytes of names, values and captions one read of a document's fields
+/// takes in: a field keeps its ancestors' names and values (§12.7.3.1), and any
+/// number of fields may name one long string.
+const MAX_FIELD_BYTES: usize = if cfg!(test) {
+    1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+
+/// The text a `/RV` stream holds. What decoding it took is counted, also when
+/// it fails or its last filter gives less than those before.
+fn rich_text_within(doc: &PdfDocument, stream: &Object, allowance: &Allowance) -> Option<String> {
+    if allowance.is_spent() {
+        return None;
+    }
+    let before = crate::decoders::bytes_decoded();
+    let text = doc.stream_data_at(stream).ok();
+    let cost = usize::try_from(crate::decoders::bytes_decoded() - before).unwrap_or(usize::MAX);
+    // The text itself is counted as it is read.
+    let length = text.as_ref().map_or(0, Vec::len);
+    if !allowance.take(cost.saturating_sub(length)) {
+        return None;
+    }
+    decode_within(&text?, allowance)
+}
 
 /// The inheritable entries in force at a field (ISO 32000-1:2008 Table 220,
 /// §12.7.3.3, Table 229): the nearest ancestor's, unless the field sets its
@@ -294,10 +322,11 @@ impl FormExtractor {
         doc.resolve_shared(obj)
     }
 
-    /// The text of the text string `obj` is or names.
-    fn text_of(doc: &PdfDocument, obj: &Object) -> Option<String> {
+    /// The text of the text string `obj` is or names, `None` when `allowance`
+    /// has no room for it.
+    fn text_of(doc: &PdfDocument, obj: &Object, allowance: &Allowance) -> Option<String> {
         let string = Self::resolve_object(doc, obj).ok()?;
-        Self::decode_text_string(string.as_string()?)
+        decode_within(string.as_string()?, allowance)
     }
 
     /// Decode a text string (§7.9.2.2) with the crate's one decoder.
@@ -390,6 +419,7 @@ impl FormExtractor {
         // name and the values it inherits (§12.7.3.2).
         let mut result = Vec::new();
         let mut visited = std::collections::HashSet::new();
+        let allowance = Allowance::of(MAX_FIELD_BYTES);
         let has_parent = |f: &Object| {
             Self::resolve_object(doc, f)
                 .ok()
@@ -406,8 +436,20 @@ impl FormExtractor {
                 &defaults,
                 0,
                 &mut visited,
+                &allowance,
                 &mut result,
             )?;
+        }
+        if allowance.is_spent() {
+            doc.push_structured_warning_once(Warning {
+                category: WarningCategory::ContentSkipped,
+                page: None,
+                message: format!(
+                    "the form's fields hold more than {MAX_FIELD_BYTES} bytes of names and \
+                     values; the field that went past them and those after it are not read"
+                ),
+                spec_section: Some("12.7.3"),
+            });
         }
 
         Ok(result)
@@ -426,6 +468,7 @@ impl FormExtractor {
     /// * `doc` - The PDF document
     /// * `field_ref` - Reference to the field object
     /// * `parent_name` - Full qualified name of parent field (for hierarchy)
+    /// * `allowance` - The bytes the fields may still take in
     /// * `result` - Vector to accumulate extracted fields
     fn extract_field_recursive(
         doc: &PdfDocument,
@@ -434,6 +477,7 @@ impl FormExtractor {
         parent: &Inherited,
         depth: usize,
         visited: &mut std::collections::HashSet<crate::object::ObjectRef>,
+        allowance: &Allowance,
         result: &mut Vec<FormField>,
     ) -> Result<()> {
         // A /Kids chain that leads back to itself would recurse until the
@@ -463,6 +507,10 @@ impl FormExtractor {
             return Ok(());
         }
 
+        if allowance.is_spent() {
+            return Ok(());
+        }
+
         // Resolve field dictionary
         let field = Self::resolve_object(doc, field_ref)?;
         let field_dict = match field.as_dict() {
@@ -483,7 +531,7 @@ impl FormExtractor {
         // Get field name from /T (partial name)
         let partial_name = field_dict
             .get("T")
-            .and_then(|obj| Self::text_of(doc, obj))
+            .and_then(|obj| Self::text_of(doc, obj, allowance))
             .unwrap_or_default();
 
         // Build full qualified name
@@ -494,6 +542,10 @@ impl FormExtractor {
         } else {
             format!("{}.{}", parent_name, partial_name)
         };
+
+        if !allowance.take(partial_name.len().saturating_add(full_name.len())) {
+            return Ok(());
+        }
 
         // Recurse into Kids and also emit a row for parent fields
         // that carry a /T name, matching pypdf's traversal. The
@@ -521,6 +573,7 @@ impl FormExtractor {
                         &inherited,
                         depth + 1,
                         visited,
+                        allowance,
                         result,
                     )?;
                 }
@@ -558,16 +611,19 @@ impl FormExtractor {
         }
 
         // Extract field value
-        let value = inherited
-            .get("V")
-            .map(|obj| Self::parse_field_value(obj, &field_type))
-            .unwrap_or(FieldValue::None);
+        let inherited_value = |key: &str| {
+            inherited
+                .get(key)
+                .filter(|obj| allowance.take_object(obj))
+                .map(|obj| Self::parse_field_value(obj, &field_type))
+        };
+        let value = inherited_value("V").unwrap_or(FieldValue::None);
         // A button with no /V may still show a state: its widget's /AS is
         // the appearance the page draws (§12.5.5), and a producer that sets
         // only that has checked the box all the same.
         let value = match value {
             FieldValue::None if field_type == FieldType::Button => {
-                Self::widget_appearance_state(doc, field_dict)
+                Self::widget_appearance_state(doc, field_dict, allowance)
                     .map(|state| Self::parse_field_value(&Object::Name(state), &field_type))
                     .unwrap_or(FieldValue::None)
             },
@@ -575,12 +631,16 @@ impl FormExtractor {
         };
 
         // Extract tooltip
-        let tooltip = field_dict.get("TU").and_then(|obj| Self::text_of(doc, obj));
+        let tooltip = field_dict
+            .get("TU")
+            .and_then(|obj| Self::text_of(doc, obj, allowance));
 
         // §12.7.3.1: /Rect, /BS and /MK are widget entries. A field that is
         // not its own widget takes them from its first widget kid.
         let kids = match field_dict.get("Kids") {
-            Some(kids) if !field_dict.contains_key("Rect") => Self::resolve_object(doc, kids).ok(),
+            Some(kids) if !field_dict.contains_key("Rect") => Self::resolve_object(doc, kids)
+                .ok()
+                .filter(|kids| allowance.take_object(kids)),
             _ => None,
         };
         let is_widget = |kid: &Resolved<'_>| {
@@ -632,9 +692,7 @@ impl FormExtractor {
         });
 
         // Extract default value /DV
-        let default_value = inherited
-            .get("DV")
-            .map(|obj| Self::parse_field_value(obj, &field_type));
+        let default_value = inherited_value("DV");
 
         // Extract max length /MaxLen (text fields only)
         let max_length = inherited.get("MaxLen").and_then(|obj| match obj {
@@ -652,25 +710,27 @@ impl FormExtractor {
         let default_appearance = inherited
             .get("DA")
             .and_then(Object::as_string)
-            .and_then(Self::decode_text_string);
+            .and_then(|da| decode_within(da, allowance));
 
         // Extract border style /BS
         let border_style = widget_dict
             .get("BS")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .filter(|bs| allowance.take_object(bs))
             .and_then(|obj| Self::parse_border_style(&obj));
 
         // Extract appearance characteristics /MK
         let appearance_chars = widget_dict
             .get("MK")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
-            .and_then(|obj| Self::parse_appearance_characteristics(doc, &obj));
+            .and_then(|obj| Self::parse_appearance_characteristics(doc, &obj, allowance));
 
         // Table 231: /Opt holds text strings or [export display] pairs.
-        let text = |o: &Object| Self::text_of(doc, o);
+        let text = |o: &Object| Self::text_of(doc, o, allowance);
         let options: Vec<ChoiceOption> = field_dict
             .get("Opt")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .filter(|options| allowance.take_object(options))
             .and_then(|opts| {
                 let options = opts.as_array()?.iter();
                 let options =
@@ -698,6 +758,7 @@ impl FormExtractor {
         let selected_indices = field_dict
             .get("I")
             .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .filter(|indices| allowance.take_object(indices))
             .and_then(|obj| Some(obj.as_array()?.iter().filter_map(index).collect()))
             .unwrap_or_default();
         let mapping_name = field_dict.get("TM").and_then(text);
@@ -706,16 +767,15 @@ impl FormExtractor {
             field_dict
                 .get("RV")
                 .and_then(|obj| match &*Self::resolve_object(doc, obj).ok()? {
-                    stream @ Object::Stream { .. } => {
-                        let bytes = stream.decode_stream_data().ok()?;
-                        Some(
-                            Self::decode_text_string(&bytes)
-                                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned()),
-                        )
-                    },
+                    Object::Stream { .. } => rich_text_within(doc, obj, allowance),
                     other => text(other),
                 });
         let default_style = field_dict.get("DS").and_then(text);
+
+        // A field read in part is not a field of the document.
+        if allowance.is_spent() {
+            return Ok(());
+        }
 
         // Create form field
         let form_field = FormField {
@@ -828,6 +888,7 @@ impl FormExtractor {
     fn widget_appearance_state(
         doc: &PdfDocument,
         field_dict: &std::collections::HashMap<String, Object>,
+        allowance: &Allowance,
     ) -> Option<String> {
         let own = field_dict
             .get("AS")
@@ -835,7 +896,8 @@ impl FormExtractor {
             .map(str::to_string);
         let kids = field_dict
             .get("Kids")
-            .and_then(|k| Self::resolve_object(doc, k).ok());
+            .and_then(|k| Self::resolve_object(doc, k).ok())
+            .filter(|kids| allowance.take_object(kids));
         let kids = kids.as_deref().and_then(Object::as_array);
         let states = own
             .into_iter()
@@ -899,6 +961,7 @@ impl FormExtractor {
     fn parse_appearance_characteristics(
         doc: &PdfDocument,
         obj: &Object,
+        allowance: &Allowance,
     ) -> Option<AppearanceCharacteristics> {
         let dict = obj.as_dict()?;
 
@@ -935,11 +998,12 @@ impl FormExtractor {
             .and_then(|o| Self::resolve_object(doc, o).ok())
             .and_then(|o| parse_color(o.as_array()?));
 
-        let caption = dict.get("CA").and_then(|o| Self::text_of(doc, o));
+        let text = |o: &Object| Self::text_of(doc, o, allowance);
+        let caption = dict.get("CA").and_then(text);
 
-        let rollover_caption = dict.get("RC").and_then(|o| Self::text_of(doc, o));
+        let rollover_caption = dict.get("RC").and_then(text);
 
-        let alternate_caption = dict.get("AC").and_then(|o| Self::text_of(doc, o));
+        let alternate_caption = dict.get("AC").and_then(text);
 
         let rotation = dict.get("R").and_then(|o| match o {
             Object::Integer(i) => Some(*i as u32),

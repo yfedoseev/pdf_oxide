@@ -6,6 +6,8 @@
 //!
 //! Phase 5
 
+use crate::color::space::NamedSpaces;
+use crate::color::space::SharedSpaces;
 use crate::error::{Error, Result};
 use crate::extractors::ccitt_bilevel;
 use crate::geometry::Rect;
@@ -627,11 +629,12 @@ impl PdfImage {
             ImageData::Jpeg(_) => {
                 let dynamic_image = self.to_dynamic_image()?;
                 let rgb = dynamic_image.to_rgb8();
+                // In the size it was decoded to: the data has a size of its own (§7.4.8).
                 encoder
                     .write_image(
                         rgb.as_raw(),
-                        self.width,
-                        self.height,
+                        rgb.width(),
+                        rgb.height(),
                         image::ColorType::Rgb8.into(),
                     )
                     .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
@@ -741,7 +744,7 @@ impl PdfImage {
                     jpeg_data.len(),
                     &jpeg_data[..min(jpeg_data.len(), 16)]
                 );
-                image::load_from_memory(jpeg_data)
+                image::load_from_memory_with_format(jpeg_data, image::ImageFormat::Jpeg)
                     .map_err(|e| Error::Decode(format!("Failed to decode JPEG: {}", e)))
                     .and_then(|img| clip_to_sample_grid(img, self.width, self.height))
                     .map(|img| self.icc_samples_to_srgb(img))
@@ -1258,7 +1261,8 @@ fn resolve_tint_transform<'d>(
     };
 
     let doc = doc?;
-    let function = resolve(arr.get(3)?)?;
+    let function = doc.resolve_in_the_clear(arr.get(3)?).ok()?;
+    let function = Object::clone(&function);
     let dict = function.as_dict()?;
     // §7.10.1: a function has as many inputs as /Domain has pairs. A tint
     // transform takes one per ink; any other count is malformed and the image
@@ -1521,7 +1525,8 @@ pub fn extract_image_from_xobject(
     obj_ref: Option<ObjectRef>,
     color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
 ) -> Result<PdfImage> {
-    extract_image_from_xobject_at(doc, xobject, obj_ref, color_space_map, None)
+    let color_space_map = color_space_map.map(|map| -> &dyn NamedSpaces { map });
+    extract_image_from_named_spaces_at(doc, xobject, obj_ref, color_space_map, None)
 }
 
 /// Extract an image XObject, decoding no larger than `target` where the format
@@ -1551,6 +1556,19 @@ pub fn extract_image_from_xobject_at(
     xobject: &crate::object::Object,
     obj_ref: Option<ObjectRef>,
     color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+    target: Option<(u32, u32)>,
+) -> Result<PdfImage> {
+    let spaces = color_space_map.map(|spaces| spaces as &dyn NamedSpaces);
+    extract_image_from_named_spaces_at(doc, xobject, obj_ref, spaces, target)
+}
+
+/// [`extract_image_from_xobject_at`] with the spaces of a page or form as a renderer
+/// holds them.
+pub(crate) fn extract_image_from_named_spaces_at(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&dyn NamedSpaces>,
     target: Option<(u32, u32)>,
 ) -> Result<PdfImage> {
     extract_image_from_xobject_with(doc, xobject, obj_ref, color_space_map, target, false, None)
@@ -1589,7 +1607,7 @@ pub(crate) fn extract_image_unblending_matte(
     doc: Option<&crate::document::PdfDocument>,
     xobject: &crate::object::Object,
     obj_ref: Option<ObjectRef>,
-    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+    color_space_map: Option<&dyn NamedSpaces>,
     target: Option<(u32, u32)>,
     matte: &mut MatteUnblend<'_>,
 ) -> Result<PdfImage> {
@@ -1663,6 +1681,17 @@ pub fn extract_image_ink_tints(
     obj_ref: Option<ObjectRef>,
     color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
 ) -> Result<PdfImage> {
+    let spaces = color_space_map.map(|spaces| spaces as &dyn NamedSpaces);
+    ink_tints_from_named_spaces(doc, xobject, obj_ref, spaces)
+}
+
+/// [`extract_image_ink_tints`] with the spaces of a page or form as a renderer holds them.
+pub(crate) fn ink_tints_from_named_spaces(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&dyn NamedSpaces>,
+) -> Result<PdfImage> {
     extract_image_from_xobject_with(doc, xobject, obj_ref, color_space_map, None, true, None)
 }
 
@@ -1670,7 +1699,7 @@ fn extract_image_from_xobject_with(
     doc: Option<&crate::document::PdfDocument>,
     xobject: &crate::object::Object,
     obj_ref: Option<ObjectRef>,
-    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+    color_space_map: Option<&dyn NamedSpaces>,
     target: Option<(u32, u32)>,
     keep_ink_tints: bool,
     matte: Option<&mut MatteUnblend<'_>>,
@@ -1740,9 +1769,7 @@ fn extract_image_from_xobject_with(
     //
     // So an absent /ColorSpace is legal on a JPX image, and erroring on it
     // rejected a valid file outright: a page whose only content was one such
-    // image rendered completely blank, where MuPDF, pdfium, poppler and
-    // Ghostscript all paint it and agree on its tone to within 0.81 of a grey
-    // level. `decode_jpx_image` already ignores this value and derives the
+    // image rendered completely blank. `decode_jpx_image` already ignores this value and derives the
     // pixel format from the codestream's own component count, so the
     // placeholder below is never read for that path — it exists only to
     // satisfy the shared prologue.
@@ -1781,13 +1808,13 @@ fn extract_image_from_xobject_with(
                 };
                 match default {
                     Some(key) => map
-                        .get(key)
+                        .named(key)
                         .map(|cs| match cs.as_reference() {
                             Some(r) => d.load_object(r).unwrap_or_else(|_| cs.clone()),
                             None => cs.clone(),
                         })
                         .unwrap_or(res),
-                    None => map.get(name).cloned().unwrap_or(res),
+                    None => map.named(name).cloned().unwrap_or(res),
                 }
             } else {
                 res
@@ -1805,6 +1832,10 @@ fn extract_image_from_xobject_with(
     // `Object::Stream` dict, so an unresolved reference silently falls back to
     // `N = 3` and a CMYK (N = 4) image is labelled as RGB. Resolve the stream
     // reference here so the component count reflects the real profile.
+    let second_of_space = match &resolved_color_space {
+        Object::Array(arr) => arr.get(1).and_then(Object::as_reference),
+        _ => None,
+    };
     let resolved_color_space =
         if let (Some(doc_mut), Object::Array(arr)) = (doc, &resolved_color_space) {
             if arr.len() > 1 {
@@ -1856,7 +1887,7 @@ fn extract_image_from_xobject_with(
     // profile if one exists — the standard PDF/X assumption per
     // ISO 32000-1:2008 §14.11.5.
     let direct_icc_profile = if matches!(color_space, ColorSpace::ICCBased(_)) {
-        resolve_icc_profile_from_obj(doc, &resolved_color_space)
+        resolve_icc_profile_from_obj(doc, &resolved_color_space, second_of_space)
     } else if color_space == ColorSpace::DeviceCMYK {
         doc.and_then(|d| d.output_intent_cmyk_profile())
     } else {
@@ -2591,9 +2622,13 @@ fn ccitt_or_jbig2_parms(
 ///
 /// No error is returned — callers treat "no profile" as "fall back to
 /// device colour space" per §8.6.5.5's /Alternate clause.
+///
+/// `stream` is the reference the profile was named by, where `cs_obj` has the
+/// stream itself in its place: the document keeps one profile for it.
 pub(crate) fn resolve_icc_profile_from_obj(
     doc: Option<&crate::document::PdfDocument>,
     cs_obj: &crate::object::Object,
+    stream: Option<ObjectRef>,
 ) -> Option<std::sync::Arc<crate::color::IccProfile>> {
     use crate::object::Object;
 
@@ -2604,18 +2639,19 @@ pub(crate) fn resolve_icc_profile_from_obj(
         return None;
     }
 
-    // Second element should be a stream (already resolved by the caller
-    // in the common path) or a reference we still need to dereference.
-    let profile_obj = match (&arr[1], doc) {
-        (Object::Stream { .. }, _) => arr[1].clone(),
-        (Object::Reference(r), Some(d)) => match d.load_object(*r) {
-            Ok(obj) => obj,
-            Err(_) => return None,
-        },
-        _ => return None,
-    };
+    match (doc, arr[1].as_reference().or(stream)) {
+        (Some(doc), Some(stream)) => doc.icc_profile(stream),
+        _ => icc_profile_in(&arr[1], |stream| stream.decode_stream_data()).map(std::sync::Arc::new),
+    }
+}
 
-    let Object::Stream { dict, .. } = &profile_obj else {
+/// The profile that the stream of an `ICCBased` space holds, which `decode` gives the data
+/// of.
+pub(crate) fn icc_profile_in(
+    stream: &crate::object::Object,
+    decode: impl FnOnce(&crate::object::Object) -> Result<Vec<u8>>,
+) -> Option<crate::color::IccProfile> {
+    let crate::object::Object::Stream { dict, .. } = stream else {
         return None;
     };
     // `N` is mandatory per PDF 32000-1 §8.6.5.5 Table 66.
@@ -2623,10 +2659,7 @@ pub(crate) fn resolve_icc_profile_from_obj(
         .get("N")
         .and_then(|obj| obj.as_integer())
         .filter(|n| matches!(*n, 1 | 3 | 4))? as u8;
-
-    let bytes = profile_obj.decode_stream_data().ok()?;
-    let profile = crate::color::IccProfile::parse(bytes, n)?;
-    Some(std::sync::Arc::new(profile))
+    crate::color::IccProfile::parse(decode(stream).ok()?, n)
 }
 
 /// Outcome of resolving an `[/Indexed base hival lookup]` colour space:
@@ -2662,6 +2695,7 @@ fn resolve_indexed_palette(
     // Resolve the base color-space object. When it's an array like
     // [/ICCBased <stream_ref>], resolve inner references so
     // parse_color_space can read /N from the ICC stream dict.
+    let mut second_of_base = None;
     let base_obj = if let Some(d) = doc {
         let outer = if let Some(r) = arr[1].as_reference() {
             d.load_object(r)?
@@ -2669,6 +2703,7 @@ fn resolve_indexed_palette(
             arr[1].clone()
         };
         if let Object::Array(mut inner) = outer {
+            second_of_base = inner.get(1).and_then(Object::as_reference);
             for item in inner.iter_mut() {
                 if let Some(r) = item.as_reference() {
                     if let Ok(resolved) = d.load_object(r) {
@@ -2700,13 +2735,13 @@ fn resolve_indexed_palette(
     // `None` — the decoder then falls back to the process-ink model as
     // if no profile were present.
     let base_profile = if matches!(base_cs, ColorSpace::ICCBased(_)) {
-        resolve_icc_profile_from_obj(doc, &base_obj)
+        resolve_icc_profile_from_obj(doc, &base_obj, second_of_base)
     } else {
         None
     };
 
     // hival bounds the valid index range. Resolve via indirect reference if
-    // needed; treat invalid / missing values as "unknown" and skip truncation.
+    // needed; where it is no such number, the most an index can be (§8.6.6.3).
     let hival_obj = if let Some(d) = doc {
         if let Some(r) = arr[2].as_reference() {
             d.load_object(r)?
@@ -2716,24 +2751,16 @@ fn resolve_indexed_palette(
     } else {
         arr[2].clone()
     };
-    let hival: Option<usize> = hival_obj.as_integer().and_then(|i| {
-        if (0..=255).contains(&i) {
-            Some(i as usize)
-        } else {
-            None
-        }
-    });
+    let hival = hival_obj
+        .as_integer()
+        .and_then(|highest| u8::try_from(highest).ok())
+        .map_or(255, usize::from);
 
-    let lookup_obj = if let Some(d) = doc {
-        if let Some(r) = arr[3].as_reference() {
-            d.load_object(r)?
-        } else {
-            arr[3].clone()
-        }
-    } else {
-        arr[3].clone()
+    let lookup_obj = match doc {
+        Some(d) => d.resolve_in_the_clear(&arr[3])?.into_shared(),
+        None => std::sync::Arc::new(arr[3].clone()),
     };
-    let mut palette_bytes = match &lookup_obj {
+    let mut palette_bytes = match &*lookup_obj {
         Object::String(s) => s.clone(),
         Object::Stream { .. } => lookup_obj.decode_stream_data()?,
         _ => return Ok(None),
@@ -2746,11 +2773,9 @@ fn resolve_indexed_palette(
     // greater than hival fall into the out-of-range branch of the expander.
     // Per PDF 32000-1:2008 §8.6.6.3 the lookup is exactly (hival + 1) * N bytes;
     // anything beyond that is stray data that must not be mapped to pixels.
-    if let Some(h) = hival {
-        let expected = (h + 1).saturating_mul(n);
-        if expected > 0 && palette_bytes.len() > expected {
-            palette_bytes.truncate(expected);
-        }
+    let expected = (hival + 1).saturating_mul(n);
+    if expected > 0 {
+        palette_bytes.truncate(expected);
     }
 
     // Device-independent colour-space palettes must be converted to
@@ -3564,7 +3589,7 @@ pub(crate) fn dct_samples(jpeg_data: &[u8], ncomp: usize) -> Result<(Vec<u8>, u3
     match ncomp {
         4 => straight_cmyk_jpeg_samples(jpeg_data),
         1 | 3 => {
-            let img = image::load_from_memory(jpeg_data)
+            let img = image::load_from_memory_with_format(jpeg_data, image::ImageFormat::Jpeg)
                 .map_err(|e| Error::Decode(format!("Failed to decode JPEG: {e}")))?;
             let (w, h) = (img.width(), img.height());
             let samples = if ncomp == 1 {
@@ -3848,14 +3873,12 @@ fn decode_jbig2_image(
 
     // Load optional JBIG2Globals (shared symbol dictionaries referenced by multiple
     // embedded JBIG2 streams in the same PDF).
-    let globals: Option<Vec<u8>> = (|| -> Option<Vec<u8>> {
-        let dp = ccitt_or_jbig2_parms(dict, doc, &["JBIG2Decode"])?;
-        let globals_ref = dp.as_dict()?.get("JBIG2Globals")?.as_reference()?;
-        let d = doc.as_ref()?;
-        let globals_obj = d.load_object(globals_ref).ok()?;
-        d.decode_stream_with_encryption(&globals_obj, globals_ref)
-            .ok()
-    })();
+    let globals_ref = ccitt_or_jbig2_parms(dict, doc, &["JBIG2Decode"])
+        .and_then(|parms| parms.as_dict()?.get("JBIG2Globals")?.as_reference());
+    let globals = match (doc, globals_ref) {
+        (Some(doc), Some(globals_ref)) => doc.jbig2_globals(globals_ref)?,
+        _ => None,
+    };
 
     // Not strict: a stream cut short, or a region that fails, keeps what was
     // decoded before it, as other readers show such an image (the decoder's
@@ -3864,7 +3887,7 @@ fn decode_jbig2_image(
     let image_area = u64::from(width) * u64::from(height);
     let jbig2_bytes = crate::decoders::jbig2::decodable_part(&jbig2_bytes, Some(image_area))?;
     let globals = globals
-        .as_deref()
+        .as_ref()
         .map(|shared| crate::decoders::jbig2::decodable_part(shared, None))
         .transpose()?;
     let settings = hayro_jbig2::DecodeSettings {
@@ -4324,6 +4347,25 @@ impl PdfFilter {
     }
 }
 
+/// How many filters of a stream are listed, and how many bytes of an unknown one's name:
+/// one more than any stream can be decoded with, and the longest name there is (Annex C).
+const MAX_LISTED_FILTERS: usize = 17;
+const MAX_LISTED_FILTER_NAME_BYTES: usize = 127;
+
+/// `object` read through `doc`; null where that fails.
+fn resolve_within<'a>(
+    doc: Option<&crate::document::PdfDocument>,
+    object: &'a crate::object::Object,
+) -> crate::document::Resolved<'a> {
+    use crate::document::Resolved;
+    match doc {
+        Some(doc) => doc
+            .resolve_shared(object)
+            .unwrap_or_else(|_| Resolved::Shared(std::sync::Arc::new(crate::object::Object::Null))),
+        None => Resolved::Borrowed(object),
+    }
+}
+
 /// Parses the `/Filter` entry of an image dictionary into a `Vec<PdfFilter>`.
 ///
 /// The spec allows either a single name (`/DCTDecode`) or an array of names
@@ -4338,18 +4380,18 @@ pub(crate) fn parse_filter_chain(
     doc: Option<&crate::document::PdfDocument>,
 ) -> Vec<PdfFilter> {
     use crate::object::Object;
-    let resolve = |o: &Object| -> Object {
-        match (o.as_reference(), doc) {
-            (Some(r), Some(doc)) => doc.load_object(r).unwrap_or(Object::Null),
-            _ => o.clone(),
-        }
+    let null = Object::Null;
+    let named = |name: &str| {
+        PdfFilter::from_name(crate::utils::safe_prefix(name, MAX_LISTED_FILTER_NAME_BYTES))
     };
-    let mut chain: Vec<PdfFilter> = match dict.get("Filter").map(resolve) {
-        Some(Object::Name(n)) => vec![PdfFilter::from_name(&n)],
-        Some(Object::Array(arr)) => arr
+    let filter = dict.get("Filter").unwrap_or(&null);
+    let filter = resolve_within(doc, filter);
+    let mut chain: Vec<PdfFilter> = match &*filter {
+        Object::Name(n) => vec![named(n)],
+        Object::Array(arr) => arr
             .iter()
-            .map(resolve)
-            .filter_map(|o| o.as_name().map(PdfFilter::from_name))
+            .take(MAX_LISTED_FILTERS)
+            .filter_map(|o| resolve_within(doc, o).as_name().map(named))
             .collect(),
         _ => vec![],
     };
@@ -4396,25 +4438,23 @@ fn image_dictionary_flags(
     doc: Option<&crate::document::PdfDocument>,
 ) -> (Option<Vec<f32>>, bool, bool, bool) {
     use crate::object::Object;
-    let resolve = |o: &Object| -> Object {
-        match (o.as_reference(), doc) {
-            (Some(r), Some(doc)) => doc.load_object(r).unwrap_or(Object::Null),
-            _ => o.clone(),
-        }
-    };
-    let decode = dict.get("Decode").map(resolve).and_then(|d| {
+    // Two numbers for each colour component (§8.9.5.2).
+    const MAX_DECODE_NUMBERS: usize = 2 * crate::limits::MAX_COLOUR_COMPONENTS;
+    let entry = |key: &str| dict.get(key).map(|value| resolve_within(doc, value));
+    let decode = entry("Decode").and_then(|d| {
         d.as_array().map(|a| {
             a.iter()
-                .map(|v| match resolve(v) {
-                    Object::Integer(i) => i as f32,
-                    Object::Real(r) => r as f32,
+                .take(MAX_DECODE_NUMBERS)
+                .map(|v| match &*resolve_within(doc, v) {
+                    Object::Integer(i) => *i as f32,
+                    Object::Real(r) => *r as f32,
                     _ => f32::NAN,
                 })
                 .collect::<Vec<f32>>()
         })
     });
-    let present = |key: &str| !matches!(dict.get(key).map(resolve), None | Some(Object::Null));
-    let image_mask = matches!(dict.get("ImageMask").map(resolve), Some(Object::Boolean(true)));
+    let present = |key: &str| !matches!(entry(key).as_deref(), None | Some(Object::Null));
+    let image_mask = matches!(entry("ImageMask").as_deref(), Some(Object::Boolean(true)));
     (decode, present("SMask"), present("Mask"), image_mask)
 }
 
@@ -4524,7 +4564,7 @@ pub struct PdfImageHandle<'doc> {
     /// `/ColorSpace` (e.g. `/CS0`) the same way the renderer does. Empty when the
     /// image's colour space needs no resource lookup (the common case), which
     /// preserves the original `color_space_map=None` decode path.
-    color_space_resources: std::collections::HashMap<String, crate::object::Object>,
+    color_space_resources: std::sync::Arc<SharedSpaces>,
     /// For an Indexed image (`[/Indexed base hival lookup]`, §8.6.6.3), the
     /// resolved de-indexed *base* colour space; `None` for non-Indexed images.
     indexed_base: Option<ColorSpace>,
@@ -4548,8 +4588,6 @@ impl<'doc> PdfImageHandle<'doc> {
     /// decode flow ([`raw_compressed_bytes`](Self::raw_compressed_bytes) then
     /// `decode`) without re-enumerating the page.
     pub fn decode(&self) -> Result<PdfImage> {
-        use crate::extractors::extract_image_from_xobject;
-
         let xobject_for_extract;
         let (obj, obj_ref) = match &self.source {
             PdfImageSource::XObject(obj_ref) => {
@@ -4566,28 +4604,17 @@ impl<'doc> PdfImageHandle<'doc> {
         // The Default* spaces (§8.6.5.6) are left out: they set how the page
         // shows a device-space image, while an extracted image keeps the
         // samples and space it was stored in.
-        const DEFAULTS: [&str; 3] = ["DefaultGray", "DefaultRGB", "DefaultCMYK"];
-        let without_defaults;
-        let resources = if DEFAULTS
-            .iter()
-            .any(|k| self.color_space_resources.contains_key(*k))
-        {
-            without_defaults = self
-                .color_space_resources
-                .iter()
-                .filter(|(k, _)| !DEFAULTS.contains(&k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<std::collections::HashMap<_, _>>();
-            &without_defaults
-        } else {
-            &self.color_space_resources
-        };
-        let cs_map = if resources.is_empty() {
-            None
-        } else {
-            Some(resources)
-        };
-        let mut image = extract_image_from_xobject(Some(self.doc), obj, obj_ref, cs_map)?;
+        struct WithoutDefaults<'a>(&'a SharedSpaces);
+        impl NamedSpaces for WithoutDefaults<'_> {
+            fn named(&self, name: &str) -> Option<&crate::object::Object> {
+                let is_default = matches!(name, "DefaultGray" | "DefaultRGB" | "DefaultCMYK");
+                self.0.named(name).filter(|_| !is_default)
+            }
+        }
+        let spaces = WithoutDefaults(&self.color_space_resources);
+        let spaces = (!self.color_space_resources.is_empty()).then_some(&spaces as _);
+        let mut image =
+            extract_image_from_named_spaces_at(Some(self.doc), obj, obj_ref, spaces, None)?;
 
         // Use pre-computed bbox and rotation from Phase 1 — no need to call
         // back into document.rs helpers here.
@@ -4808,7 +4835,7 @@ fn transform_bbox_with_ctm(
 ///   `DeviceRGB` on parse failure.
 fn resolve_color_space_for_handle(
     entry: &crate::object::Object,
-    color_space_resources: &std::collections::HashMap<String, crate::object::Object>,
+    color_space_resources: &dyn NamedSpaces,
     doc: Option<&crate::document::PdfDocument>,
 ) -> (ColorSpace, Option<ColorSpace>) {
     use crate::object::Object;
@@ -4820,7 +4847,7 @@ fn resolve_color_space_for_handle(
             if !matches!(name.as_str(), "DeviceGray" | "DeviceRGB" | "DeviceCMYK" | "Pattern") =>
         {
             color_space_resources
-                .get(name)
+                .named(name)
                 .cloned()
                 .unwrap_or_else(|| entry.clone())
         },
@@ -4883,7 +4910,7 @@ pub(crate) fn image_handle_from_xobject<'doc>(
     xobject_dict: &std::collections::HashMap<String, crate::object::Object>,
     ctm: crate::content::Matrix,
     paint_order: usize,
-    color_space_resources: &std::collections::HashMap<String, crate::object::Object>,
+    color_space_resources: &std::sync::Arc<SharedSpaces>,
 ) -> Option<PdfImageHandle<'doc>> {
     // /Width and /Height may be indirect references (ISO 32000-1 §7.3.10);
     // resolve them the same way `extract_image_from_xobject` does.
@@ -4926,7 +4953,7 @@ pub(crate) fn image_handle_from_xobject<'doc>(
     // the default when `/ColorSpace` is absent.
     let (color_space, indexed_base) = match xobject_dict.get("ColorSpace") {
         _ if image_mask => (ColorSpace::DeviceGray, None),
-        Some(entry) => resolve_color_space_for_handle(entry, color_space_resources, Some(doc)),
+        Some(entry) => resolve_color_space_for_handle(entry, &**color_space_resources, Some(doc)),
         None => (ColorSpace::DeviceRGB, None),
     };
 
@@ -4955,7 +4982,7 @@ pub(crate) fn image_handle_from_xobject<'doc>(
         ctm,
         doc,
         source: PdfImageSource::XObject(obj_ref),
-        color_space_resources: color_space_resources.clone(),
+        color_space_resources: std::sync::Arc::clone(color_space_resources),
         indexed_base,
     })
 }
@@ -4967,7 +4994,7 @@ pub(crate) fn image_handle_from_inline<'doc>(
     data: Vec<u8>,
     ctm: crate::content::Matrix,
     paint_order: usize,
-    color_space_resources: &std::collections::HashMap<String, crate::object::Object>,
+    color_space_resources: &std::sync::Arc<SharedSpaces>,
 ) -> Option<PdfImageHandle<'doc>> {
     use crate::object::Object;
 
@@ -4999,7 +5026,7 @@ pub(crate) fn image_handle_from_inline<'doc>(
     // and `[/Indexed base ...]` (§8.6.6.3) reports `Indexed` + de-indexed base.
     let (color_space, indexed_base) = match expanded.get("ColorSpace") {
         _ if image_mask => (ColorSpace::DeviceGray, None),
-        Some(entry) => resolve_color_space_for_handle(entry, color_space_resources, Some(doc)),
+        Some(entry) => resolve_color_space_for_handle(entry, &**color_space_resources, Some(doc)),
         None => (ColorSpace::DeviceRGB, None),
     };
 
@@ -5043,7 +5070,7 @@ pub(crate) fn image_handle_from_inline<'doc>(
             stream_object,
             compressed_bytes,
         },
-        color_space_resources: color_space_resources.clone(),
+        color_space_resources: std::sync::Arc::clone(color_space_resources),
         indexed_base,
     })
 }
@@ -5051,6 +5078,10 @@ pub(crate) fn image_handle_from_inline<'doc>(
 #[cfg(test)]
 #[path = "_tests/images__handle_color_space_tests.rs"]
 mod handle_color_space_tests;
+
+#[cfg(test)]
+#[path = "_tests/images__repeated_draws_tests.rs"]
+mod repeated_draws_tests;
 
 #[cfg(test)]
 #[path = "_tests/images__png_bytes_panic_safety_tests.rs"]

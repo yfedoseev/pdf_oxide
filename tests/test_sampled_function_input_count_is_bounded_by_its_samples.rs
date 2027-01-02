@@ -6,10 +6,10 @@
 //! of samples in each input dimension of the sample table." The evaluator
 //! interpolates among the 2^m grid points surrounding the input, and computed
 //! that count as `1usize << n_in` with `n_in` taken from the `/Domain` length.
-//! A `/Size` of forty 1s passes the sample-count check (the table holds one
-//! sample) and drives 2^40 iterations of the interpolation loop; seventy 1s
-//! shift past the width of `usize`, which is a panic in a debug build and a
-//! silently wrong count in release.
+//! A `/Size` of thirty-two 1s, as many as a colour may have components
+//! (Annex C, Table C.1), passes the sample-count check (the table holds one
+//! sample) and drives 2^32 iterations of the interpolation loop. Of more
+//! components no colour is asked of the function.
 //!
 //! An input dimension with a single sample has nothing to interpolate: its
 //! floor index is 0, its fraction 0, and the "upper" corner is clamped back to
@@ -19,7 +19,7 @@
 //! stream. The bound is the data, not the declaration.
 //!
 //! The fixture reaches the evaluator through the only multi-input caller: a
-//! luminosity soft mask whose `/BC` names forty tints against a forty-colorant
+//! luminosity soft mask whose `/BC` names its tints against a 32-colorant
 //! `/DeviceN` group (§11.6.5.2 Table 144). The tint transform's single sample
 //! is 0xFF, so the backdrop is white, the mask is 1 everywhere, and the masked
 //! black band must paint in full.
@@ -149,17 +149,21 @@ fn assert_band_painted(img: &image::RgbaImage) {
 }
 
 #[test]
-fn test_forty_single_sample_inputs_evaluate_promptly() {
-    let img = render_within(masked_band_with_devicen_backdrop(40, 0xFF), Duration::from_secs(120));
+fn test_as_many_single_sample_inputs_as_colorants_evaluate_promptly() {
+    let img = render_within(masked_band_with_devicen_backdrop(32, 0xFF), Duration::from_secs(120));
     assert_band_painted(&img);
 }
 
 #[test]
-fn test_seventy_single_sample_inputs_do_not_overflow_the_corner_count() {
+fn test_a_backdrop_of_more_colorants_than_allowed_is_grey() {
     // Seventy is past the bit width of `usize` on every supported target, so
     // a corner count computed as `1 << n_in` cannot even be formed.
-    let img = render_within(masked_band_with_devicen_backdrop(70, 0xFF), Duration::from_secs(120));
-    assert_band_painted(&img);
+    for sample in [0x00, 0xFF] {
+        let pdf = masked_band_with_devicen_backdrop(70, sample);
+        let img = render_within(pdf, Duration::from_secs(120));
+        assert_eq!(img.get_pixel(100, 100).0, [127, 127, 127, 255], "half of the band");
+        assert_eq!(img.get_pixel(100, 40).0, [255; 4], "nothing above it");
+    }
 }
 
 #[test]
@@ -168,7 +172,7 @@ fn test_the_sample_value_is_what_reaches_the_backdrop() {
     // black, the mask is 0, and the band must not paint. Without this, a
     // renderer that ignored /BC and painted the band regardless would pass
     // the two tests above.
-    let img = render_within(masked_band_with_devicen_backdrop(40, 0x00), Duration::from_secs(120));
+    let img = render_within(masked_band_with_devicen_backdrop(32, 0x00), Duration::from_secs(120));
     let inside = img.get_pixel(100, 100).0;
     assert!(
         inside[0] > 240 && inside[1] > 240 && inside[2] > 240,

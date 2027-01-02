@@ -108,6 +108,13 @@ fn test_flatten_policy_discards_the_layer_configuration() {
     assert!(!content.contains("HIDDEN"));
 }
 
+/// What is left of the page's own content, which stands between each `q` that it lacks and `Q`
+/// before the covers.
+fn own_part_of(left: &str) -> &str {
+    let enclosed = left.trim_start_matches("q\n");
+    enclosed.split_once("\n\nQ\n").expect("enclosed").0
+}
+
 /// What a hidden layer does to the graphics state is done all the same (§8.11.3.2): each content
 /// with the one a redaction elsewhere on the page leaves.
 #[test]
@@ -156,9 +163,7 @@ fn test_the_state_a_hidden_layer_sets_stays() {
     ] {
         let content = format!("/OC /L1 BDC {layer} EMC {after}");
         let left = redacted_page(content.as_bytes(), RedactionOptions::default());
-        assert!(left.starts_with("q"), "{left}");
-        let shown = left[2..].split("\nQ").next().unwrap_or_default();
-        let shown = shown
+        let shown = own_part_of(&left)
             .replace(".000000", "")
             .replace("0.500000", "0.5")
             .replace("83.664001", "83.664");
@@ -176,7 +181,7 @@ fn test_a_path_begun_before_a_hidden_layer_is_painted_once() {
     ] {
         let content = format!("10 10 5 5 re /OC /L1 BDC {layer} EMC {after}");
         let left = redacted_page(content.as_bytes(), RedactionOptions::default());
-        let shown = left[2..].split("\nQ").next().unwrap_or_default();
+        let shown = own_part_of(&left);
         assert_eq!(shown.replace(".000000", ""), expected, "{content}\n{left}");
     }
 }
@@ -250,7 +255,7 @@ fn test_replacement_text_of_hidden_content_is_removed() {
                     /Span << /Alt (HIDDEN) >> BDC /OC /L1 BDC 1 1 2 2 re W n EMC EMC \
                     /Span << /Alt (HIDDEN) >> BDC /OC /L1 BDC 3 3 2 2 re W EMC n EMC";
     let left = redacted_page(content, RedactionOptions::default());
-    let shown = left[2..].split("\nQ").next().unwrap_or_default();
+    let shown = own_part_of(&left);
     assert_eq!(
         shown.replace(".000000", ""),
         "/Span <</MCID 1>> BDC\nBT\n/F1 12 Tf\n72 650 Td\nET\nEMC\n\

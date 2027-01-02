@@ -1,7 +1,10 @@
 use super::*;
 
 /// Objects 10 upward of an in-memory name tree, and a `resolve` over them.
-fn store(objects: Vec<Object>) -> impl Fn(crate::object::ObjectRef) -> Option<Object> {
+fn store(
+    objects: Vec<Object>,
+) -> impl Fn(crate::object::ObjectRef) -> Option<std::sync::Arc<Object>> {
+    let objects: Vec<_> = objects.into_iter().map(std::sync::Arc::new).collect();
     move |r: crate::object::ObjectRef| objects.get((r.id as usize).checked_sub(10)?).cloned()
 }
 
@@ -356,7 +359,7 @@ fn arr_dest(page_obj: u32) -> Object {
         Object::Name("Fit".to_string()),
     ])
 }
-fn no_resolve() -> impl Fn(crate::object::ObjectRef) -> Option<Object> {
+fn no_resolve() -> impl Fn(crate::object::ObjectRef) -> Option<std::sync::Arc<Object>> {
     |_r| None
 }
 
@@ -504,8 +507,8 @@ fn names_tree_kids_with_limits_and_indirection() {
         ),
     ]));
     let resolve = move |rf: ObjectRef| match rf.id {
-        100 => Some(leaf_l.clone()),
-        101 => Some(leaf_r.clone()),
+        100 => Some(std::sync::Arc::new(leaf_l.clone())),
+        101 => Some(std::sync::Arc::new(leaf_r.clone())),
         _ => None,
     };
     let root = Object::Dictionary(HashMap::from([(
@@ -549,10 +552,10 @@ fn names_tree_cyclic_kids_is_bounded() {
     // obj 200's Kids points back at obj 200 forever.
     let resolve = |rf: ObjectRef| {
         if rf.id == 200 {
-            Some(Object::Dictionary(HashMap::from([(
+            Some(std::sync::Arc::new(Object::Dictionary(HashMap::from([(
                 "Kids".to_string(),
                 Object::Array(vec![Object::Reference(ObjectRef::new(200, 0))]),
-            )])))
+            )]))))
         } else {
             None
         }
@@ -621,4 +624,78 @@ fn test_outline_action_is_remote_for_file_actions_and_threads_of_a_file_only() {
     assert!(doc.outline_action_is_remote(&in_a_file));
     let with_dest = item_dict(&[("A", thread), ("Dest", Object::String(b"intro".to_vec()))]);
     assert!(!doc.outline_action_is_remote(&with_dest));
+}
+
+/// What is taken for a destination is what gives one.
+#[test]
+fn test_a_value_is_a_destination_when_one_is_read_from_it() {
+    let wrapped = |inner: Object| dict(vec![("D", inner)]);
+    let reference = |id| Object::Reference(crate::object::ObjectRef::new(id, 0));
+    let load = |r: crate::object::ObjectRef| match r.id {
+        7 => Some(std::sync::Arc::new(arr_dest(3))),
+        8 => Some(std::sync::Arc::new(dict(vec![("D", reference(7))]))),
+        _ => None,
+    };
+    for (value, expected) in [
+        (arr_dest(3), Some(arr_dest(3))),
+        (reference(7), Some(arr_dest(3))),
+        (reference(8), Some(arr_dest(3))),
+        (wrapped(arr_dest(3)), Some(arr_dest(3))),
+        (wrapped(s("name")), Some(s("name"))),
+        (wrapped(reference(9)), None),
+        (reference(9), None),
+        (dict(vec![]), None),
+        (s("name"), None),
+    ] {
+        assert_eq!(is_dest_value(&value, &load), expected.is_some(), "{value:?}");
+        assert_eq!(normalize_dest_value(&value, &load), expected, "{value:?}");
+    }
+}
+
+/// Objects that many items name are not copied for each of them: one title, and one
+/// destination with more after it than one has (Table 151).
+#[test]
+fn test_what_the_items_of_an_outline_share_takes_a_bounded_size() {
+    use std::fmt::Write as _;
+    const ITEMS: usize = 100;
+    let mut file = "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>\nendobj\n\
+         4 0 obj\n<< /First 10 0 R /Last 109 0 R >>\nendobj\n"
+        .to_string();
+    write!(file, "5 0 obj\n({})\nendobj\n", "T".repeat(1_000_000)).expect("written");
+    write!(file, "6 0 obj\n[3 0 R /XYZ {}]\nendobj\n", "7 ".repeat(50_000)).expect("written");
+    for id in 10..10 + ITEMS {
+        let next = if id + 1 < 10 + ITEMS {
+            format!("/Next {} 0 R", id + 1)
+        } else {
+            String::new()
+        };
+        write!(
+            file,
+            "{id} 0 obj\n<< /Title 5 0 R /Parent 4 0 R /Dest 6 0 R {next} >>\nendobj\n"
+        )
+        .expect("written");
+    }
+    file.push_str("trailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    let doc = crate::PdfDocument::from_bytes(file.into_bytes()).expect("opened");
+    let items = doc.get_outline().expect("read").expect("an outline");
+    assert_eq!(items.len(), ITEMS);
+    let titles: Vec<usize> = items.iter().map(|item| item.title.len()).collect();
+    let none = "(No Title)".len();
+    let kept = MAX_OUTLINE_TEXT_BYTES / 1_000_000;
+    assert_eq!(titles, [vec![1_000_000; kept], vec![none; ITEMS - kept]].concat());
+    for item in &items {
+        assert!(matches!(item.dest, Some(Destination::PageIndex(0))), "{:?}", item.dest);
+        let view = item.view.as_ref().expect("a view");
+        assert_eq!((view.fit_type.as_str(), &view.params), ("XYZ", &vec![Some(7.0); 4]));
+    }
+    let messages: Vec<String> = doc
+        .structured_warnings()
+        .into_iter()
+        .map(|w| w.message)
+        .collect();
+    let said = "the titles of the outline and the names of its destinations take more than \
+                67108864 bytes; the other items are kept without them";
+    assert_eq!(messages.iter().filter(|message| *message == said).count(), 1, "{messages:?}");
 }

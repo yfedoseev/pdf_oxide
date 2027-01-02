@@ -1446,6 +1446,7 @@ fn make_span_text(x: f32, y: f32, width: f32, height: f32, text: &str, font_size
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -4832,4 +4833,150 @@ fn test_a_figures_open_middle_does_not_keep_it_with_the_text_below() {
     assert!(strategy
         .row_cut_past_a_lopsided_gap(&spans, &indices)
         .is_none());
+}
+
+/// Rows of two words that stand very far apart: each of thousands of regions is as wide
+/// as the page. The projections of the page are bounded together, and no word is lost.
+#[test]
+fn test_projections_of_many_wide_regions_are_bounded_together() {
+    let page = |reach: f32| -> Vec<TextSpan> {
+        (0..4096)
+            .flat_map(|row| {
+                let y = row as f32 * 14.0;
+                [
+                    make_span_text(0.0, y, 20.0, 10.0, "word", 10.0),
+                    make_span_text(reach, y, 5.0, 10.0, "b", 10.0),
+                ]
+            })
+            .collect()
+    };
+    let spans = page(95_000.0);
+    let start = crate::test_clock::thread_cpu();
+    let ordered = XYCutStrategy::new().order_spans(spans.clone(), true);
+    let taken = crate::test_clock::thread_cpu().saturating_sub(start);
+    assert_eq!(ordered.len(), spans.len());
+    assert!(taken < std::time::Duration::from_secs(20), "{taken:?}");
+    // The next page has its own.
+    assert_eq!(PROJECTION_WORK_LEFT.get(), Some(MAX_PROJECTION_WORK));
+}
+
+/// What a partition has left is spent once: then nothing more is projected.
+#[test]
+fn test_projection_work_is_refused_once_it_is_spent() {
+    let _scope = PageDirectionScope::enter();
+    assert!(take_projection_work(MAX_PROJECTION_WORK - 1));
+    {
+        let _inner = PageDirectionScope::enter();
+        assert!(!take_projection_work(2));
+    }
+    assert!(!take_projection_work(1));
+}
+
+/// What a look at every pair of runs of a row finds is found for the whole row at once.
+#[test]
+fn test_runs_that_continue_others_across_a_corridor_are_found() {
+    let mut state = 3_u32;
+    let mut next = |below: u32| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) % below
+    };
+    let corridor = (40.0, 60.0);
+    let mut found = [0; 2];
+    for _ in 0..4000 {
+        let mut row: Vec<RowRun> = (0..next(7))
+            .map(|_| {
+                let left = next(100) as f32;
+                let ends = left + next(30) as f32 / 2.0;
+                (left, ends, next(3) > 0, next(8) as f32 / 2.0, ends)
+            })
+            .collect();
+        row.sort_by(|a, b| crate::utils::safe_float_cmp(a.0, b.0));
+        let expected = row.iter().any(|r| {
+            r.2 && r.0 < corridor.1
+                && r.1 > corridor.0
+                && row
+                    .iter()
+                    .any(|l| l.1 <= r.0 + 0.5 && r.0 - l.1 <= 1.5 * r.3 && l.0 < r.0)
+        });
+        let row: Vec<&RowRun> = row.iter().collect();
+        assert_eq!(a_run_in_the_corridor_continues_another(&row, corridor), expected, "{row:?}");
+        found[usize::from(expected)] += 1;
+    }
+    assert!(found.iter().all(|&times| times > 100), "{found:?}");
+}
+
+/// A position joins the cluster that a look at each of them in turn finds first.
+#[test]
+fn test_positions_join_the_first_cluster_near_them() {
+    let mut state = 9_u32;
+    let mut next = |below: u32| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) % below
+    };
+    let mut clusters = Clusters::default();
+    let mut expected: Vec<(f32, usize)> = Vec::new();
+    for _ in 0..5000 {
+        let x = next(30_000) as f32 / 7.0 - 1000.0;
+        let held = match expected.iter_mut().find(|(c, _)| (*c - x).abs() <= 30.0) {
+            Some(c) => {
+                c.0 = (c.0 * c.1 as f32 + x) / (c.1 as f32 + 1.0);
+                c.1 += 1;
+                c.1
+            },
+            None => {
+                expected.push((x, 1));
+                1
+            },
+        };
+        assert_eq!(clusters.add(x, 30.0), held);
+    }
+    assert_eq!(clusters.clusters, expected);
+}
+
+/// A position without end is in a cluster of its own, each time.
+#[test]
+fn test_a_position_without_end_is_near_no_cluster() {
+    let mut clusters = Clusters::default();
+    for x in [
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::MAX,
+    ] {
+        assert_eq!(clusters.add(x, 30.0), 1, "{x}");
+    }
+    assert_eq!(clusters.add(f32::MAX, 30.0), 2);
+    assert_eq!(clusters.add(0.0, 30.0), 1);
+    assert_eq!(clusters.add(20.0, 30.0), 2);
+}
+
+/// The text on the baseline of each row is found without a walk over the other rows.
+#[test]
+fn test_the_rows_of_a_long_table_are_compared_in_linear_time() {
+    const ROWS: usize = 20_000;
+    let mut spans = Vec::new();
+    for row in 0..ROWS {
+        let y = 15.0 * row as f32;
+        // A label, and a value that ends at 400 or begins a fixed gap after the label.
+        let label = 50.0 + (row % 5) as f32 * 10.0;
+        for (x, width) in [(20.0, label), (380.0, 20.0), (label + 60.0, 30.0)] {
+            spans.push(TextSpan {
+                text: "7,50".to_string(),
+                bbox: Rect::new(x, y, width, 10.0),
+                font_size: 10.0,
+                ..Default::default()
+            });
+        }
+    }
+    let every_third = |from: usize| (from..3 * ROWS).step_by(3).collect::<Vec<usize>>();
+    let [labels, values, after] = [0, 1, 2].map(every_third);
+    let started = crate::test_clock::thread_cpu();
+    assert!(is_a_column_of_values(&spans, &labels, &values));
+    assert!(rows_each_one_line_with_a_wide_space(&spans, &labels, &after));
+    assert!(!rows_each_one_line_with_a_wide_space(&spans, &labels, &values));
+    let took = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
 }

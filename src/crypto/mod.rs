@@ -25,6 +25,7 @@ mod provider;
 mod rust_provider;
 mod types;
 
+pub(crate) use active::ensure_allowed;
 pub use active::{
     active, active_policy, inventory, is_policy_set, is_set, record_algorithm_use, set_policy,
     set_provider, SetPolicyError, SetProviderError,

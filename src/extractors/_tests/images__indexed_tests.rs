@@ -539,3 +539,31 @@ fn extract_lab_whitepoint_missing_falls_back_to_d65() {
     let wp = LabParams::from_color_space(&cs).white;
     assert!((wp[0] - 0.9505).abs() < 1e-6);
 }
+
+/// §8.6.6.3: hival is at most 255. Of a table longer than that no more is taken where
+/// hival is no such number, and no less of one it does not describe.
+#[test]
+fn test_a_palette_has_no_more_entries_than_an_index_can_name() {
+    use crate::object::Object;
+    let entries = |hival: Object, stated: usize| {
+        let table = Object::String(vec![7; stated * 3]);
+        let space = Object::Array(vec![
+            Object::Name("Indexed".into()),
+            Object::Name("DeviceRGB".into()),
+            hival,
+            table,
+        ]);
+        let read = resolve_indexed_palette(None, &space).expect("read");
+        read.expect("a palette").palette.len() / 3
+    };
+    for hival in [
+        Object::Integer(256),
+        Object::Integer(-1),
+        Object::Null,
+        Object::Real(255.0),
+    ] {
+        assert_eq!(entries(hival.clone(), 1_000), 256, "{hival:?}");
+        assert_eq!(entries(hival.clone(), 9), 9, "{hival:?}");
+    }
+    assert_eq!(entries(Object::Integer(1), 1_000), 2);
+}

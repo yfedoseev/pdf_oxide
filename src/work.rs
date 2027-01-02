@@ -9,6 +9,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum Work {
+    /// Numbers read of stitching functions to find where they jump.
+    BreakpointNumbers,
+    /// CMaps of composite fonts' encodings decoded and parsed.
+    EncodingCMapReads,
     /// Name-tree entries read to resolve named destinations.
     NameTreeEntries,
     /// Characters read by the per-step bookkeeping of joining a line's runs.
@@ -205,6 +209,10 @@ pub enum Work {
     PredefinedCmapUnpacks,
     /// Font dictionaries read into a font.
     FontDictReads,
+    /// Fonts looked up for the resources of a page being drawn.
+    FontsReadForPage,
+    /// Embedded fonts read for a conversion.
+    FontsTakenOut,
     /// Encoders set up to compress streams.
     CompressorSetups,
     /// Indirect objects copied for a caller that asked for one of its own.
@@ -223,10 +231,30 @@ pub enum Work {
     /// Stops given to a gradient shader, which looks through them at every
     /// pixel.
     GradientStops,
+    /// Stitching functions read with their arrays.
+    StitchingReads,
+    /// Items of arrays read to tell fonts from one another.
+    FontValues,
+    /// References followed to tell fonts from one another.
+    FontReferences,
+    /// Spans looked at for the place of a match.
+    SpansSearched,
+    /// Paths copied for the clip that a `W` makes of them.
+    ClipPathCopies,
+    /// Documents opened, from a file or from bytes.
+    DocumentsOpened,
+    /// Declarations of matching rules read by the style cascade.
+    CascadeDeclarations,
+    /// Blocks of several words that a short one is measured against, to find the one that it
+    /// stands inside.
+    InsetHostsMeasured,
+    /// Values counted to find the size of the object that holds them. The last kind:
+    /// the table of counts ends with it.
+    ValuesMeasured,
 }
 
 #[cfg(any(test, feature = "test-support"))]
-const KINDS: usize = 88;
+const KINDS: usize = Work::ValuesMeasured as usize + 1;
 
 #[cfg(any(test, feature = "test-support"))]
 fn slot(w: Work) -> usize {

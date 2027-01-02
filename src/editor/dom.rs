@@ -32,6 +32,7 @@
 
 use crate::annotation_types::AnnotationSubtype;
 use crate::annotations::Annotation as ReadAnnotation;
+use crate::editor::SourceRun;
 use crate::elements::{
     ContentElement, ImageContent, LineCap, LineJoin, PathContent, PathOperation, StructureElement,
     TableCellContent, TableContent, TextContent,
@@ -40,6 +41,7 @@ use crate::geometry::Rect;
 use crate::layout::Color;
 use crate::writer::Annotation as WriteAnnotation;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Unique element identifier (UUID-based).
@@ -64,7 +66,7 @@ impl Default for ElementId {
 /// Path to an element in the content tree.
 ///
 /// Represented as a sequence of child indices: [idx0, idx1, idx2, ...]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ElementPath {
     /// Sequence of child indices traversing from root to element.
     pub path: Vec<usize>,
@@ -79,6 +81,46 @@ impl ElementPath {
         let mut path = self.path.clone();
         path.push(idx);
         Self { path }
+    }
+}
+
+/// Where each element of a page stands, by its ID, and which stands where.
+#[derive(Debug, Clone, Default)]
+struct ElementIndex {
+    paths: HashMap<ElementId, ElementPath>,
+    ids: HashMap<ElementPath, ElementId>,
+}
+
+impl ElementIndex {
+    fn insert(&mut self, id: ElementId, path: ElementPath) {
+        self.ids.insert(path.clone(), id);
+        self.paths.insert(id, path);
+    }
+
+    fn get(&self, id: &ElementId) -> Option<&ElementPath> {
+        self.paths.get(id)
+    }
+
+    fn id_at(&self, path: &ElementPath) -> Option<ElementId> {
+        self.ids.get(path).copied()
+    }
+
+    /// Takes out the child `gone` of the root with all in it, and moves up those after
+    /// it: each keeps its ID, which a caller may hold.
+    fn remove_child(&mut self, gone: usize) {
+        self.paths.retain(|_, path| match path.path.first_mut() {
+            Some(child) if *child == gone => false,
+            Some(child) => {
+                *child -= usize::from(*child > gone);
+                true
+            },
+            None => true,
+        });
+        self.ids = self
+            .paths
+            .iter()
+            .map(|(id, path)| (path.clone(), *id))
+            .collect();
     }
 }
 
@@ -746,7 +788,7 @@ pub struct AnnotationWrapper {
     /// Unique ID for this annotation in the editing session
     id: AnnotationId,
     /// Original annotation data (if read from PDF)
-    original: Option<ReadAnnotation>,
+    original: Option<Arc<ReadAnnotation>>,
     /// New/modified annotation (for writing)
     writer_annotation: Option<WriteAnnotation>,
     /// Whether this annotation has been modified
@@ -772,7 +814,7 @@ impl AnnotationWrapper {
     pub fn from_read(annotation: ReadAnnotation) -> Self {
         Self {
             id: AnnotationId::new(),
-            original: Some(annotation),
+            original: Some(Arc::new(annotation)),
             writer_annotation: None,
             modified: false,
             source_ref: None,
@@ -878,9 +920,23 @@ impl AnnotationWrapper {
         self.writer_annotation.as_ref()
     }
 
+    /// Hold, of an annotation that is as it was read, the copy of it that `read` has:
+    /// any number of pages may list one object, and each would keep it whole.
+    pub(crate) fn share_original(
+        &mut self,
+        read: &mut HashMap<crate::object::ObjectRef, Arc<ReadAnnotation>>,
+    ) {
+        if self.modified {
+            return;
+        }
+        if let (Some(at), Some(original)) = (self.source_ref, &mut self.original) {
+            *original = Arc::clone(read.entry(at).or_insert_with(|| Arc::clone(original)));
+        }
+    }
+
     /// Get the original read annotation.
     pub fn original(&self) -> Option<&ReadAnnotation> {
-        self.original.as_ref()
+        self.original.as_deref()
     }
 
     /// Set the contents/text of the annotation.
@@ -888,7 +944,7 @@ impl AnnotationWrapper {
     /// A new annotation of a kind that is written without contents, a link or
     /// a popup, stays as it is, and a warning is logged.
     pub fn set_contents(&mut self, text: impl Into<String>) {
-        if let Some(ref mut original) = self.original {
+        if let Some(original) = self.original.as_mut().map(Arc::make_mut) {
             original.contents = Some(text.into());
             self.edits.contents = true;
             self.modified = true;
@@ -902,7 +958,7 @@ impl AnnotationWrapper {
     /// The points of a new annotation (a line's ends, the strokes of an ink
     /// annotation, the quadrilaterals of a marked text) move with it.
     pub fn set_rect(&mut self, rect: Rect) {
-        if let Some(ref mut original) = self.original {
+        if let Some(original) = self.original.as_mut().map(Arc::make_mut) {
             original.rect = Some([
                 rect.x as f64,
                 rect.y as f64,
@@ -924,7 +980,7 @@ impl AnnotationWrapper {
     /// A new annotation of a kind that is written without a colour, such as a
     /// stamp or a popup, stays as it is, and a warning is logged.
     pub fn set_color(&mut self, r: f32, g: f32, b: f32) {
-        if let Some(ref mut original) = self.original {
+        if let Some(original) = self.original.as_mut().map(Arc::make_mut) {
             original.color = Some(vec![r as f64, g as f64, b as f64]);
             self.edits.color = true;
             self.modified = true;
@@ -938,7 +994,7 @@ impl AnnotationWrapper {
     /// A new watermark, whose text needs a colour, keeps it, as the kinds that
     /// [`Self::set_color`] leaves alone stay as they are.
     pub fn clear_color(&mut self) {
-        if let Some(ref mut original) = self.original {
+        if let Some(original) = self.original.as_mut().map(Arc::make_mut) {
             original.color = None;
             self.edits.color = true;
             self.modified = true;
@@ -1016,7 +1072,7 @@ impl AnnotationWrapper {
 pub struct PdfPage {
     pub page_index: usize,
     pub root: StructureElement,
-    element_map: HashMap<ElementId, ElementPath>,
+    element_map: ElementIndex,
     dirty_elements: HashSet<ElementId>,
     pub width: f32,
     pub height: f32,
@@ -1034,6 +1090,217 @@ pub struct PdfPage {
     /// are destructively redacted from it instead — otherwise such edits would
     /// be silently dropped on save.
     pending_erasures: Vec<crate::geometry::Rect>,
+    /// The same as what is to be redacted in user space.
+    erased: Vec<Erased>,
+    /// The elements that are in the page no more. One of them that was saved goes when
+    /// the page is saved again.
+    removed: Vec<ElementId>,
+    /// What each of the children read from the source page was read from, by
+    /// index. Shorter than the children read where nothing is known of them.
+    sources: Vec<SourceText>,
+    /// How many redactions the page had had when it was read.
+    pub(crate) redactions_when_read: usize,
+    /// How many regions were to be redacted on it then.
+    pub(crate) regions_when_read: usize,
+}
+
+/// A child of a page as it was read from the source.
+#[derive(Clone)]
+struct SourceText {
+    run: SourceRun,
+    bbox: Rect,
+    text: String,
+    /// The child that is saved in its place since it was edited.
+    copy: Option<usize>,
+}
+
+/// Something read from the source page that an edit took away.
+#[derive(Debug, Clone)]
+pub(crate) struct Erased {
+    /// What tells it from others, in copies of the page too.
+    pub(crate) id: ElementId,
+    /// What to redact of the page's content.
+    pub(crate) regions: Vec<crate::redaction::RedactionRegion>,
+    /// The text that was there.
+    pub(crate) text: String,
+    /// Whether the regions may miss some of it, or hold more.
+    pub(crate) is_unsure: bool,
+}
+
+/// An element that an edit puts over the content of a source page.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedElement {
+    /// The element of the page it is, for one that has an ID.
+    pub(crate) id: Option<ElementId>,
+    pub(crate) element: ContentElement,
+    /// The matrix to draw it under, with the element at the origin, when it
+    /// does not stand upright in user space.
+    pub(crate) matrix: Option<[f32; 6]>,
+    /// Where the text of the page stood that it is an edited copy of. Empty for
+    /// an element the caller made.
+    pub(crate) copied_from: Vec<crate::redaction::RedactionRegion>,
+    /// How many regions were to be redacted on the page when it was read for the
+    /// edit.
+    pub(crate) regions_before: usize,
+}
+
+impl StagedElement {
+    /// The area the element is drawn in, as a redaction measures it. Text is
+    /// written in one of the standard fonts from the corner of its box, however
+    /// wide the box is.
+    pub(crate) fn reach(&self, fonts: &crate::writer::FontManager) -> Rect {
+        let ContentElement::Text(text) = &self.element else {
+            return self.element.bbox();
+        };
+        let name = crate::writer::map_base14_font_name(&text.font.name, text.is_bold());
+        let size = text.font.size.abs();
+        let width = fonts
+            .text_width(&text.text, &name, size)
+            .max(text.bbox.width);
+        let (above, below) = crate::redaction::text_engine::GLYPH_ENVELOPE;
+        let [a, b, c, d, e, f] =
+            self.matrix
+                .unwrap_or([1.0, 0.0, 0.0, 1.0, text.bbox.x, text.bbox.y]);
+        let (x0, y0, x1, y1) = [
+            (0.0, below * size),
+            (width, below * size),
+            (0.0, above * size),
+            (width, above * size),
+        ]
+        .map(|(x, y)| (a * x + c * y + e, b * x + d * y + f))
+        .iter()
+        .fold(
+            (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+            |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        );
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+
+    /// How much of this element `erased`, read from a page it is drawn on, took
+    /// away: what was read on the line the element stands on, over its words, with
+    /// letters of theirs.
+    pub(crate) fn taken_by(&self, erased: &[Erased], fonts: &crate::writer::FontManager) -> Taken {
+        let ContentElement::Text(text) = &self.element else {
+            return Taken::Nothing;
+        };
+        let written = crate::fonts::encoding::as_written_in_winansi(&text.text);
+        let own = letters(&written);
+        if own.is_empty() {
+            return Taken::Nothing;
+        }
+        let [a, b, c, d, e, f] =
+            self.matrix
+                .unwrap_or([1.0, 0.0, 0.0, 1.0, text.bbox.x, text.bbox.y]);
+        let drawn_at = crate::content::Matrix { a, b, c, d, e, f };
+        let Some(to_element) = crate::redaction::image_prune::invert_affine(&drawn_at) else {
+            return Taken::Part;
+        };
+        let name = crate::writer::map_base14_font_name(&text.font.name, text.is_bold());
+        let width_of = |text: &str| fonts.text_width(text, &name, self.font_size());
+        let reaches_to = width_of(&written);
+        let mut words: Vec<(String, f32, f32, f32)> = written
+            .split_whitespace()
+            .map(|word| {
+                let begins = word.as_ptr() as usize - written.as_ptr() as usize;
+                (letters(word), width_of(&written[..begins]), width_of(word), 0.0)
+            })
+            .filter(|(word, ..)| !word.is_empty())
+            .collect();
+        for erased in erased {
+            let other = letters(&erased.text);
+            let spans = erased.spans_on_line(&to_element);
+            let is_over = spans
+                .iter()
+                .any(|(from, to)| to.min(reaches_to) - from.max(0.0) > NEAR.min(reaches_to / 2.0));
+            if !is_over || other.is_empty() {
+                continue;
+            }
+            let is_piece = own.contains(&other);
+            let mut is_of_these = is_piece;
+            for (word, begins, width, covered) in &mut words {
+                if is_piece || other.contains(word.as_str()) {
+                    is_of_these = true;
+                    *covered += spans
+                        .iter()
+                        .map(|(from, to)| (to.min(*begins + *width) - from.max(*begins)).max(0.0))
+                        .sum::<f32>();
+                }
+            }
+            if !is_of_these && spans.iter().any(|(from, _)| from.abs() <= NEAR) {
+                // Read before this was put there, or read as another text.
+                return Taken::Part;
+            }
+        }
+        let is_touched = |width: f32, covered: f32| covered > NEAR.min(width / 2.0);
+        let is_taken = |width: f32, covered: f32| {
+            is_touched(width, covered) && width - covered <= (2.0 * NEAR).max(0.05 * width)
+        };
+        if words
+            .iter()
+            .all(|&(_, _, width, covered)| is_taken(width, covered))
+        {
+            Taken::Whole
+        } else if words
+            .iter()
+            .any(|&(_, _, width, covered)| is_touched(width, covered))
+        {
+            Taken::Part
+        } else {
+            Taken::Nothing
+        }
+    }
+
+    /// The size its text is written in.
+    fn font_size(&self) -> f32 {
+        match &self.element {
+            ContentElement::Text(text) => text.font.size.abs(),
+            _ => 0.0,
+        }
+    }
+}
+
+/// Within what the box of a run read from a page is rounded by.
+const NEAR: f32 = 0.5;
+
+impl Erased {
+    /// From where to where what is taken away runs along the first axis of an
+    /// element, where it stands on that axis; `to_element` maps the page to the
+    /// element's own space. Empty for what stands on another line.
+    fn spans_on_line(&self, to_element: &crate::content::Matrix) -> Vec<(f32, f32)> {
+        self.regions
+            .iter()
+            .filter_map(|region| {
+                let [x0, y0, x1, y1] = region.bbox;
+                let corners = region.quad.unwrap_or([x0, y0, x1, y0, x1, y1, x0, y1]);
+                let mut bounds: Option<Rect> = None;
+                for [x, y] in corners.as_chunks::<2>().0 {
+                    let at = to_element.transform_point(*x, *y);
+                    let corner = Rect::new(at.x, at.y, 0.0, 0.0);
+                    bounds = Some(bounds.map_or(corner, |bounds| bounds.union(&corner)));
+                }
+                let bounds = bounds?;
+                (bounds.y.abs() <= NEAR && bounds.height > 0.0)
+                    .then_some((bounds.x, bounds.x + bounds.width))
+            })
+            .collect()
+    }
+}
+
+/// How much of an element that an edit put on a page a later edit took away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Nothing,
+    /// Some of it, or what cannot be told from it.
+    Part,
+    Whole,
+}
+
+/// `text` without what may be read otherwise than it was written: spaces and
+/// soft hyphens.
+fn letters(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '\u{ad}')
+        .collect()
 }
 
 impl PdfPage {
@@ -1047,7 +1314,7 @@ impl PdfPage {
         let mut page = Self {
             page_index,
             root,
-            element_map: HashMap::new(),
+            element_map: ElementIndex::default(),
             dirty_elements: HashSet::new(),
             width,
             height,
@@ -1055,8 +1322,13 @@ impl PdfPage {
             annotations_modified: false,
             original_child_count: None,
             pending_erasures: Vec::new(),
+            erased: Vec::new(),
+            removed: Vec::new(),
+            sources: Vec::new(),
+            redactions_when_read: 0,
+            regions_when_read: 0,
         };
-        page.rebuild_element_map();
+        page.map_elements();
         page
     }
 
@@ -1072,7 +1344,7 @@ impl PdfPage {
         let mut page = Self {
             page_index,
             root,
-            element_map: HashMap::new(),
+            element_map: ElementIndex::default(),
             dirty_elements: HashSet::new(),
             width,
             height,
@@ -1080,9 +1352,32 @@ impl PdfPage {
             annotations_modified: false,
             original_child_count: Some(original_child_count),
             pending_erasures: Vec::new(),
+            erased: Vec::new(),
+            removed: Vec::new(),
+            sources: Vec::new(),
+            redactions_when_read: 0,
+            regions_when_read: 0,
         };
-        page.rebuild_element_map();
+        page.map_elements();
         page
+    }
+
+    /// The children of this page were read from `runs`, in order.
+    pub(crate) fn read_from(mut self, runs: &[SourceRun]) -> Self {
+        self.sources = runs
+            .iter()
+            .zip(&self.root.children)
+            .map(|(run, child)| SourceText {
+                run: run.clone(),
+                bbox: child.bbox(),
+                text: match child {
+                    ContentElement::Text(text) => text.text.clone(),
+                    _ => String::new(),
+                },
+                copy: None,
+            })
+            .collect();
+        self
     }
 
     /// This page's content is a structure that replaced the page's source
@@ -1119,6 +1414,61 @@ impl PdfPage {
         &self.pending_erasures
     }
 
+    /// The elements taken out of the page since it was read.
+    pub(crate) fn removed(&self) -> &[ElementId] {
+        &self.removed
+    }
+
+    /// What the edits took away from the source page.
+    pub(crate) fn erased(&self) -> &[Erased] {
+        &self.erased
+    }
+
+    /// The elements the edits put over the source page.
+    pub(crate) fn staged(&self) -> Vec<StagedElement> {
+        let first = self.root.children.len() - self.added_children().len();
+        self.added_children()
+            .iter()
+            .enumerate()
+            .map(|(added, element)| {
+                let source = self
+                    .sources
+                    .iter()
+                    .find(|source| source.copy == Some(first + added));
+                StagedElement {
+                    id: self
+                        .element_map
+                        .id_at(&ElementPath::new().with_child(first + added)),
+                    element: element.clone(),
+                    matrix: source.and_then(|source| source.run.matrix(&element.bbox())),
+                    copied_from: source
+                        .map(|source| source.run.areas(&source.bbox))
+                        .unwrap_or_default(),
+                    regions_before: self.regions_when_read,
+                }
+            })
+            .collect()
+    }
+
+    /// Have the source text at child `index` taken away, once.
+    fn erase_source(&mut self, index: usize) {
+        if self.sources.get(index).is_some_and(|s| s.copy.is_some()) {
+            return;
+        }
+        let (run, bbox, text) = match (self.sources.get(index), self.root.children.get(index)) {
+            (Some(source), _) => (source.run.clone(), source.bbox, source.text.clone()),
+            (None, Some(child)) => (SourceRun::UPRIGHT, child.bbox(), String::new()),
+            (None, None) => return,
+        };
+        self.pending_erasures.push(bbox);
+        self.erased.push(Erased {
+            id: ElementId::new(),
+            regions: run.regions(&bbox),
+            is_unsure: run.is_unsure(),
+            text,
+        });
+    }
+
     /// Whether top-level child `idx` is part of the content this page was
     /// loaded with (as opposed to appended afterwards via `add_text` et al).
     fn is_original_index(&self, idx: usize) -> bool {
@@ -1140,22 +1490,24 @@ impl PdfPage {
             return;
         };
         let text = text.clone();
-        self.pending_erasures.push(text.bbox);
-        if !text.text.is_empty() {
-            // Append incrementally (mirroring `add_text`) rather than calling
-            // `rebuild_element_map`, which would mint fresh IDs for every
-            // existing element and silently strand any ID a caller is holding.
-            let overlay = text;
-            let new_id = ElementId::new();
-            let new_path = ElementPath::new().with_child(self.root.children.len());
-            self.root.children.push(ContentElement::Text(overlay));
-            self.element_map.insert(new_id, new_path);
+        self.erase_source(top_level_idx);
+        let earlier = self.sources.get(top_level_idx).and_then(|s| s.copy);
+        if let Some(copy) = earlier {
+            // Edited again: the one copy says what the text is now.
+            self.root.children[copy] = ContentElement::Text(text);
+        } else if !text.text.is_empty() {
+            let copy = self.root.children.len();
+            self.root.children.push(ContentElement::Text(text));
+            self.element_map
+                .insert(ElementId::new(), ElementPath::new().with_child(copy));
+            if let Some(source) = self.sources.get_mut(top_level_idx) {
+                source.copy = Some(copy);
+            }
         }
     }
 
-    /// Rebuild the element ID-to-path mapping.
-    fn rebuild_element_map(&mut self) {
-        self.element_map.clear();
+    /// Give every element an ID. Called once: a caller may hold any of them.
+    fn map_elements(&mut self) {
         let children = self.root.children.clone();
         self.traverse_and_map(&children, ElementPath::new());
     }
@@ -1754,16 +2106,7 @@ impl PdfPage {
     /// Get the correct ElementId for a path by looking it up in the element_map.
     /// Creates a reverse lookup from path to ID.
     fn get_id_for_path(&self, path: &ElementPath) -> ElementId {
-        self.element_map
-            .iter()
-            .find_map(|(id, stored_path)| {
-                if stored_path.path == path.path {
-                    Some(*id)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(ElementId::new)
+        self.element_map.id_at(path).unwrap_or_default()
     }
 
     // === Add/Remove Element Methods ===
@@ -1834,7 +2177,7 @@ impl PdfPage {
     /// Note: This only removes top-level elements. Nested elements within
     /// structures cannot be removed this way.
     pub fn remove_element(&mut self, id: ElementId) -> bool {
-        if let Some(path) = self.element_map.remove(&id) {
+        if let Some(path) = self.element_map.get(&id) {
             // Only handle top-level elements (path length = 1)
             if path.path.len() == 1 {
                 let idx = path.path[0];
@@ -1846,16 +2189,32 @@ impl PdfPage {
                     // be present in the saved output. Queue it for destructive
                     // redaction instead, and shrink the original/added boundary so
                     // the remaining original elements are still recognized as such.
+                    let mut copy = None;
                     if self.is_original_index(idx) {
-                        self.pending_erasures.push(self.root.children[idx].bbox());
+                        self.erase_source(idx);
                         if let Some(n) = self.original_child_count.as_mut() {
                             *n -= 1;
                         }
+                        if idx < self.sources.len() {
+                            copy = self.sources.remove(idx).copy;
+                        }
                     }
-                    self.root.children.remove(idx);
+                    // What an earlier edit put in its place goes with it. It
+                    // stands after every child read from the source.
+                    for gone in copy.into_iter().chain([idx]) {
+                        let path = ElementPath::new().with_child(gone);
+                        self.removed.extend(self.element_map.id_at(&path));
+                        self.root.children.remove(gone);
+                        self.element_map.remove_child(gone);
+                        for source in &mut self.sources {
+                            source.copy = match source.copy {
+                                Some(copy) if copy == gone => None,
+                                Some(copy) if copy > gone => Some(copy - 1),
+                                other => other,
+                            };
+                        }
+                    }
                     self.dirty_elements.remove(&id);
-                    // Rebuild element map since indices have shifted
-                    self.rebuild_element_map();
                     return true;
                 }
             }

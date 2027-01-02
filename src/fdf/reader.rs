@@ -377,7 +377,10 @@ fn local_name(name: &str) -> String {
 }
 
 fn attribute(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+    // Without the check that no name is repeated, which compares each name with
+    // all before it.
     e.attributes()
+        .with_checks(false)
         .flatten()
         .find(|a| a.key.as_ref() == key)
         .and_then(|a| {

@@ -2544,6 +2544,7 @@ fn make_span_w(
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -2614,6 +2615,7 @@ fn make_span(text: &str, x: f32, y: f32, font_size: f32, weight: FontWeight) -> 
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -3803,6 +3805,7 @@ fn make_span_with_width(
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -5049,6 +5052,7 @@ fn test_issue8_table_cell_renders_bold_marker() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: "Critical".to_string(),
@@ -5110,6 +5114,7 @@ fn test_table_cell_emphasis_keeps_leading_whitespace_outside_its_marker() {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -5904,4 +5909,68 @@ fn test_a_bold_term_with_its_description_on_its_baseline_is_no_heading() {
         "the description is no heading:\n{md}"
     );
     assert!(!md.contains("# POV"), "the term is no heading:\n{md}");
+}
+
+/// The short rows of a table are filled up to its widest, but not where that would write
+/// far more than the table has.
+#[test]
+fn test_short_rows_are_filled_unless_there_are_too_many() {
+    let written = |columns: usize, rows: usize, is_header: bool| {
+        let mut table = Table::new();
+        for cells in std::iter::once(columns).chain(std::iter::repeat_n(1, rows)) {
+            let mut row = TableRow::new(is_header);
+            for _ in 0..cells {
+                row.add_cell(TableCell::new("a".to_string(), is_header));
+            }
+            table.add_row(row);
+        }
+        MarkdownOutputConverter::new().render_table_markdown(&table, &TextPipelineConfig::default())
+    };
+    assert_eq!(written(3, 2, false), "| a | a | a |\n|---|---|---|\n| a | | |\n| a | | |\n");
+    let many = 2000;
+    let expected = "|".to_string()
+        + &" a |".repeat(many)
+        + "\n|"
+        + &"---|".repeat(many)
+        + "\n"
+        + &"| a |\n".repeat(many);
+    assert!(written(many, many, false) == expected);
+    // Only the first of them has a delimiter row to match where all are header rows.
+    assert!(written(many, many, true) == expected);
+}
+
+/// A mark alone on its line is left out, one beside other text is kept, and on a page of
+/// very many marks each is told apart without a walk over the others.
+#[test]
+fn test_lone_marks_on_a_long_page_are_left_out_in_linear_time() {
+    const LINES: usize = 40_000;
+    let run = |text: &str, x: f32, line: usize| {
+        let y = 40.0 * (LINES - line) as f32;
+        let span = TextSpan {
+            text: text.to_string(),
+            bbox: crate::geometry::Rect::new(x, y, 10.0, 12.0),
+            font_size: 12.0,
+            ..Default::default()
+        };
+        OrderedTextSpan::new(span, line)
+    };
+    let mut runs: Vec<OrderedTextSpan> = (0..LINES).map(|line| run(",", 72.0, line)).collect();
+    runs.push(run("a", 60.0, LINES));
+    runs.push(run("=", 72.0, LINES));
+    let started = crate::test_clock::thread_cpu();
+    let markdown = MarkdownOutputConverter::new().convert(&runs, &TextPipelineConfig::default());
+    let took = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert_eq!(markdown.expect("converts").trim(), "a =");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Rows of dashes read as separators: each is passed once, and stays as it is.
+#[test]
+fn test_a_table_of_very_many_rows_of_dashes_is_read_in_linear_time() {
+    let table = format!("| Head |\n|---|\n{}", "|---|\n".repeat(60_000));
+    let started = crate::test_clock::thread_cpu();
+    let escaped = escape_stray_leading_pipes(&format!("| stray\n\n{table}"));
+    let took = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(escaped == format!("\\| stray\n\n{table}"));
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }

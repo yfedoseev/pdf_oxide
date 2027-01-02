@@ -20,12 +20,52 @@
 /// 255-byte component limit common to ext4/APFS/NTFS).
 pub const DEFAULT_MAX_SLUG_BYTES: usize = 80;
 
-/// Windows reserved device names (case-insensitive). A slug equal to
-/// one of these (ignoring extension) is prefixed with `_`.
+/// The names of Windows devices (case-insensitive), which the superscript digits one to
+/// three number as well. A file of such a name, with whatever after its first dot, is the
+/// device on releases before Windows 11.
 const WINDOWS_RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
 ];
+
+/// Whether Windows takes a file called `name` for a device: by what stands before the
+/// first dot, without the spaces at its end.
+fn is_windows_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    WINDOWS_RESERVED
+        .iter()
+        .any(|device| device.eq_ignore_ascii_case(stem))
+}
 
 /// A file name an embedded file's name from the document can safely be
 /// saved under: the last path component only (a `/`- or `\\`-separated path,
@@ -54,12 +94,7 @@ pub fn safe_attachment_name(name: &str) -> String {
     if out.is_empty() || out == "." || out == ".." {
         return "attachment".to_string();
     }
-    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
+    if is_windows_device(&out) {
         format!("_{out}")
     } else {
         out
@@ -112,14 +147,13 @@ pub fn slugify_title_with(title: &str, max_bytes: usize) -> String {
     }
 
     // Rule 3 (cont.): trim leading/trailing '-'.
-    let mut slug = out.trim_matches('-').to_string();
-
-    // Rule 4: Windows forbids a trailing '.' or space (already no
-    // spaces after rule 2/3, but a trailing '.' can survive).
-    while slug.ends_with('.') || slug.ends_with(' ') {
-        slug.pop();
-    }
-    let mut slug = slug.trim_matches('-').to_string();
+    // Rule 4: Windows forbids a trailing '.' (there is no space left). Both
+    // go together: a '.' behind a '-' is exposed by taking the '-' away, and
+    // "." and ".." are no names of files.
+    let mut slug = out
+        .trim_start_matches('-')
+        .trim_end_matches(['-', '.'])
+        .to_string();
 
     // Rule 5: empty after sanitization => "untitled".
     if slug.is_empty() {
@@ -127,24 +161,22 @@ pub fn slugify_title_with(title: &str, max_bytes: usize) -> String {
     }
 
     // Rule 6: Windows reserved device names (case-insensitive) → `_`-prefix.
-    if WINDOWS_RESERVED
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(&slug))
-    {
+    if is_windows_device(&slug) {
         slug.insert(0, '_');
     }
 
     // Rule 7: truncate to the byte budget without splitting a UTF-8
-    // codepoint, then re-trim a dash the cut may have exposed.
+    // codepoint, then re-trim a dash or a dot the cut may have exposed.
     if slug.len() > budget {
         let mut end = budget;
         while end > 0 && !slug.is_char_boundary(end) {
             end -= 1;
         }
         slug.truncate(end);
-        let trimmed = slug.trim_matches('-');
-        if trimmed.len() != slug.len() {
-            slug = trimmed.to_string();
+        slug = slug.trim_end_matches(['-', '.']).to_string();
+        if is_windows_device(&slug) {
+            // One more letter would not fit.
+            slug = slug.replacen(|_: char| true, "_", 1);
         }
         if slug.is_empty() {
             slug = "untitled".to_string();

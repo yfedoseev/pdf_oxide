@@ -137,18 +137,26 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Pixmap, Transform};
 use crate::content::graphics_state::{GraphicsState, GraphicsStateStack, Matrix};
 use crate::content::operators::{Operator, TextElement};
 use crate::content::parser::parse_content_stream;
-use crate::document::{InksFound, PdfDocument};
+use crate::document::{InksFound, PdfDocument, Resolved};
 use crate::error::{Error, Result};
 use crate::fonts::FontInfo;
 use crate::object::{Object, ObjectRef};
 
+use super::clip_stack::{product_rounded_down, ClipStack};
 use super::ext_gstate::{parse_ext_g_state_inner, ParsedExtGState};
-use super::page_renderer::page_group_is_knockout;
+use super::page_buffers::{
+    both_rows, clear_pixmap, give_back_pixmap, DeviceRows, PageBuffersScope, NO_ROWS,
+};
+use super::page_renderer::{materialise_deferred_clip, page_group_is_knockout};
+use super::repeated_images::ImageReads;
 use super::resolution::{
     InkName, PaintBackend, PaintIntent, PaintKind, PaintSide, ResolutionContext,
     ResolutionPipeline, SeparationBackend, SeparationSurface,
 };
-use super::text_rasterizer::TextRasterizer;
+use super::scope::{
+    holder_of_resources, ColorSpaces, Fonts, NamedFont, NamedFonts, NamedSpaces, ReadTables,
+};
+use super::text_rasterizer::{rows_inked_by, TextRasterizer};
 use super::{device_bounds_rasterizable, guarded_fill_path, guarded_stroke_path};
 use crate::rendering::resolution::{DeviceColor, LogicalColor};
 use smallvec::SmallVec;
@@ -273,7 +281,7 @@ pub fn render_separation(
     // through colour operators like `rg`/`g`. Treat the named ink as referenced
     // and let the operator walk produce an honest plate.
     let inks = vec![ink_name.to_string()];
-    let referenced = inks.clone();
+    let referenced = inks.iter().cloned().collect();
     let mut plates = render_plates_for_inks(doc, page_num, dpi, &inks, &referenced)?;
     plates
         .pop()
@@ -291,8 +299,9 @@ fn render_plates_for_inks(
     page_num: usize,
     dpi: u32,
     inks: &[String],
-    referenced: &[String],
+    referenced: &HashSet<String>,
 ) -> Result<Vec<SeparationPlate>> {
+    let _buffers = PageBuffersScope::begin();
     let _sink = doc.sink_scope();
     let _page = doc.page_warning_scope(page_num);
     let _plate_work = PlateWorkScope::begin();
@@ -309,7 +318,7 @@ fn render_plates_for_inks(
     let mut render_indices: Vec<usize> = Vec::new();
     let mut empty_indices: Vec<usize> = Vec::new();
     for (i, ink) in inks.iter().enumerate() {
-        if referenced.iter().any(|r| r == ink) {
+        if referenced.contains(ink) {
             render_indices.push(i);
         } else {
             empty_indices.push(i);
@@ -327,9 +336,10 @@ fn render_plates_for_inks(
     let target_inks: Vec<&str> = render_indices.iter().map(|&i| inks[i].as_str()).collect();
 
     if !pixmaps.is_empty() {
-        let color_spaces = load_color_spaces(doc, &resources)?;
-        let mut fonts = FontsInReach::default();
-        fonts.add(doc, &resources);
+        let mut tables = ReadTables::default();
+        let color_spaces = ColorSpaces::default().within(tables.spaces(doc, &resources, None)?);
+        let mut fonts = Fonts::default();
+        fonts.enter(tables.fonts(doc, &resources, None).unwrap_or_default());
         let text_rasterizer = TextRasterizer::new();
 
         let content_data = doc.cached_page_content(page_num)?;
@@ -345,7 +355,8 @@ fn render_plates_for_inks(
         let mut ctx = SeparationContext {
             doc,
             text_rasterizer: &text_rasterizer,
-            fonts: Arc::new(fonts),
+            fonts,
+            tables,
             excluded_layers: &excluded_layers,
             text_clip: None,
             clip_levels: 0,
@@ -358,6 +369,7 @@ fn render_plates_for_inks(
             type3_budget_reported: false,
             type3_depth_reported: false,
             type3_dicts: HashMap::new(),
+            image_reads: ImageReads::default(),
         };
 
         execute_separation_operators(
@@ -434,7 +446,7 @@ fn render_plates_via_composite(
     page_num: usize,
     dpi: u32,
     inks: &[String],
-    referenced: &[String],
+    referenced: &HashSet<String>,
 ) -> Result<Vec<SeparationPlate>> {
     use crate::rendering::page_renderer::{PageRenderer, RenderOptions};
 
@@ -461,7 +473,7 @@ fn render_plates_via_composite(
     for ink in inks {
         let mut data = vec![0u8; pixel_count];
         // §8.6.6.3 "no plate" branch — unreferenced inks short-circuit.
-        if !referenced.iter().any(|r| r == ink) {
+        if !referenced.contains(ink) {
             plates.push(SeparationPlate {
                 ink_name: ink.clone(),
                 data,
@@ -521,12 +533,13 @@ fn collect_referenced_inks(
     doc: &PdfDocument,
     page_num: usize,
     found: &InksFound,
-) -> Result<Vec<String>> {
+) -> Result<HashSet<String>> {
     let resources = doc.get_page_resources(page_num)?;
-    let color_spaces = load_color_spaces(doc, &resources)?;
+    let mut tables = ReadTables::default();
+    let color_spaces = ColorSpaces::default().within(tables.spaces(doc, &resources, None)?);
     let content_data = doc.cached_page_content(page_num)?;
     let operators = parse_content_stream(&content_data)?;
-    let mut referenced: Vec<String> = Vec::new();
+    let mut referenced = HashSet::new();
     let mut visited = HashSet::new();
     let mut colour_set = vec![ColourSet::default()];
     scan_operators_for_inks(
@@ -534,6 +547,7 @@ fn collect_referenced_inks(
         doc,
         &resources,
         &color_spaces,
+        &mut tables,
         &mut referenced,
         &mut visited,
         &mut colour_set,
@@ -603,11 +617,13 @@ impl TransparencySearch {
         }
         let category = |key: &str| {
             let stored = resources.as_dict()?.get(key)?;
-            doc.resolve_object(stored).ok()
+            doc.resolve_shared(stored).ok()
         };
         let (states, xobjects) = (category("ExtGState"), category("XObject"));
-        let spaces = load_color_spaces(doc, resources).unwrap_or_default();
-        let named = |all: &Option<Object>, name: &str| all.as_ref()?.as_dict()?.get(name).cloned();
+        let spaces = ReadTables::default().spaces(doc, resources, None);
+        let spaces = ColorSpaces::default().within(spaces.unwrap_or_default());
+        let named =
+            |all: &Option<Resolved<'_>>, name: &str| all.as_ref()?.as_dict()?.get(name).cloned();
         for operator in operators {
             if self.is_transparent {
                 return;
@@ -691,7 +707,7 @@ impl TransparencySearch {
 /// Whether an XObject is an image that the walker cannot ink a plate with.
 fn is_left_out(
     xobject: &HashMap<String, Object>,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     doc: &PdfDocument,
     resources: &Object,
 ) -> bool {
@@ -733,15 +749,19 @@ fn scan_operators_for_inks(
     operators: &[Operator],
     doc: &PdfDocument,
     resources: &Object,
-    color_spaces: &HashMap<String, Object>,
-    referenced: &mut Vec<String>,
+    color_spaces: &ColorSpaces,
+    tables: &mut ReadTables,
+    referenced: &mut HashSet<String>,
     visited: &mut HashSet<(ObjectRef, ColourSet)>,
     colour_set: &mut Vec<ColourSet>,
 ) -> Result<()> {
     let xobjects = match resources {
-        Object::Dictionary(rd) => rd.get("XObject").and_then(|o| doc.resolve_object(o).ok()),
+        Object::Dictionary(rd) => rd.get("XObject").and_then(|o| doc.resolve_shared(o).ok()),
         _ => None,
     };
+
+    // The resources looked at: their inks are the same each time they are named.
+    let mut looked_at: HashSet<(&str, &str)> = HashSet::new();
 
     for op in operators {
         // A paint in a colour still the initial black lays process ink.
@@ -797,11 +817,13 @@ fn scan_operators_for_inks(
             | Operator::SetStrokeGray { .. } => {
                 push_process_inks(referenced);
             },
-            Operator::SetFillColorSpace { name } | Operator::SetStrokeColorSpace { name } => {
+            Operator::SetFillColorSpace { name } | Operator::SetStrokeColorSpace { name }
+                if looked_at.insert(("ColorSpace", name)) =>
+            {
                 inks_from_space(name, color_spaces, resources, doc, referenced);
             },
             // §8.7.4.3: a shading carries its colour space itself.
-            Operator::PaintShading { name } => {
+            Operator::PaintShading { name } if looked_at.insert(("Shading", name)) => {
                 let shading = resource_of(resources, "Shading", name, doc);
                 push_inks_of_shading(shading, color_spaces, resources, doc, referenced);
             },
@@ -811,7 +833,7 @@ fn scan_operators_for_inks(
             }
             | Operator::SetStrokeColorN {
                 name: Some(name), ..
-            } => {
+            } if looked_at.insert(("Pattern", name)) => {
                 let pattern = resource_of(resources, "Pattern", name, doc);
                 let shading = pattern
                     .as_ref()
@@ -844,20 +866,30 @@ fn scan_operators_for_inks(
                 match dict.get("Subtype").and_then(|o| o.as_name()) {
                     Some("Form") => {
                         let stream_data = doc.decode_stream_with_encryption(&xobj, reference)?;
-                        let form_resources = match dict.get("Resources") {
-                            Some(res) => doc.resolve_object(res)?,
-                            None => resources.clone(),
+                        let own = dict
+                            .get("Resources")
+                            .map(|own| doc.resolve_shared(own))
+                            .transpose()?;
+                        let form_resources = own.as_deref().unwrap_or(resources);
+                        let form_cs = match &own {
+                            Some(own) => {
+                                let holder = holder_of_resources(dict, Some(reference));
+                                color_spaces.within(tables.spaces(doc, own, holder)?)
+                            },
+                            None => color_spaces.clone(),
                         };
-                        let mut merged_cs = color_spaces.clone();
-                        merged_cs.extend(load_color_spaces(doc, &form_resources)?);
-                        if let Ok(form_ops) = parse_content_stream(&stream_data) {
+                        let form_ops = parse_content_stream(&stream_data);
+                        // Not held while the forms it draws are read.
+                        drop(stream_data);
+                        if let Ok(form_ops) = form_ops {
                             // `Do` saves and restores the state around the
                             // form (§8.10.1).
                             scan_operators_for_inks(
                                 &form_ops,
                                 doc,
-                                &form_resources,
-                                &merged_cs,
+                                form_resources,
+                                &form_cs,
+                                tables,
                                 referenced,
                                 visited,
                                 &mut vec![set],
@@ -878,7 +910,7 @@ fn scan_operators_for_inks(
 
 /// The entry `name` of the category `key` of `resources`.
 fn resource_of(resources: &Object, key: &str, name: &str, doc: &PdfDocument) -> Option<Object> {
-    let all = doc.resolve_object(resources.as_dict()?.get(key)?).ok()?;
+    let all = doc.resolve_shared(resources.as_dict()?.get(key)?).ok()?;
     doc.resolve_object(all.as_dict()?.get(name)?).ok()
 }
 
@@ -886,10 +918,10 @@ fn resource_of(resources: &Object, key: &str, name: &str, doc: &PdfDocument) -> 
 fn push_inks_of_image(
     dict: &HashMap<String, Object>,
     set: ColourSet,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
-    out: &mut Vec<String>,
+    out: &mut HashSet<String>,
 ) {
     if matches!(dict.get("ImageMask"), Some(Object::Boolean(true))) {
         // §8.9.6.2: a stencil mask is painted in the fill colour.
@@ -905,10 +937,10 @@ fn push_inks_of_image(
 
 fn push_inks_of_shading(
     shading: Option<Object>,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
-    out: &mut Vec<String>,
+    out: &mut HashSet<String>,
 ) {
     match shading.as_ref().and_then(Object::as_dict) {
         Some(dict) => {
@@ -920,29 +952,29 @@ fn push_inks_of_shading(
 
 fn inks_from_space(
     space_name: &str,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
-    out: &mut Vec<String>,
+    out: &mut HashSet<String>,
 ) {
     // Honour DefaultCMYK/RGB/Gray remap (RED #2 — see resolve_color_space).
     push_inks_of(&resolve_color_space(space_name, color_spaces, resources, doc), out);
 }
 
-fn push_ink(ink: &str, out: &mut Vec<String>) {
-    if !out.iter().any(|s| s == ink) {
-        out.push(ink.to_string());
+fn push_ink(ink: &str, out: &mut HashSet<String>) {
+    if !out.contains(ink) {
+        out.insert(ink.to_string());
     }
 }
 
-fn push_process_inks(out: &mut Vec<String>) {
+fn push_process_inks(out: &mut HashSet<String>) {
     for ink in PROCESS_INKS {
         push_ink(ink, out);
     }
 }
 
 /// The plates a colour in `space` reaches.
-fn push_inks_of(space: &ResolvedSpace, out: &mut Vec<String>) {
+fn push_inks_of(space: &ResolvedSpace, out: &mut HashSet<String>) {
     // §8.6.6.4: /All marks every plate, and /None none.
     let mut push_colorant = |name: &str| match name {
         "All" => push_process_inks(out),
@@ -1129,7 +1161,7 @@ impl ResolvedSpace {
 /// `Default*` entry, the Default mapping is consulted instead.
 fn resolve_color_space(
     space_name: &str,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
 ) -> ResolvedSpace {
@@ -1165,7 +1197,7 @@ fn resolve_color_space(
 /// itself a device alias.
 fn classify_resolved(
     cs_obj: &Object,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
 ) -> ResolvedSpace {
@@ -1194,7 +1226,7 @@ fn classify_resolved(
 
 fn classify_resolved_inner(
     cs_obj: &Object,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
 ) -> ResolvedSpace {
@@ -1255,8 +1287,22 @@ fn classify_resolved_inner(
         },
         "DeviceN" => {
             if let Some(Object::Array(ink_names)) = arr.get(1) {
+                if ink_names.len() > crate::limits::MAX_COLOUR_COMPONENTS {
+                    use crate::extractors::warnings::{Warning, WarningCategory};
+                    doc.push_structured_warning_once(Warning {
+                        category: WarningCategory::SpecViolation,
+                        page: None,
+                        message: format!(
+                            "a DeviceN colour space has more than {} colorants; those beyond \
+                             have no plate",
+                            crate::limits::MAX_COLOUR_COMPONENTS
+                        ),
+                        spec_section: Some("Annex C.2"),
+                    });
+                }
                 let names = ink_names
                     .iter()
+                    .take(crate::limits::MAX_COLOUR_COMPONENTS)
                     .filter_map(|o| o.as_name().map(|s| s.to_string()))
                     .collect();
                 ResolvedSpace::DeviceN(names)
@@ -1298,12 +1344,12 @@ fn classify_resolved_inner(
                 .and_then(|o| o.as_integer())
                 .unwrap_or(0)
                 .clamp(0, 255) as usize;
-            let lookup = match arr
-                .get(3)
-                .map(|o| doc.resolve_object(o).unwrap_or_else(|_| o.clone()))
-            {
-                Some(Object::String(bytes)) => bytes,
-                Some(stream @ Object::Stream { .. }) => match stream.decode_stream_data() {
+            let Some(lookup) = arr.get(3) else {
+                return ResolvedSpace::Unknown;
+            };
+            let lookup = match doc.resolve_object(lookup) {
+                Ok(Object::String(bytes)) => bytes,
+                Ok(Object::Stream { .. }) => match doc.stream_data_at(lookup) {
                     Ok(bytes) => bytes,
                     Err(_) => return ResolvedSpace::Unknown,
                 },
@@ -1354,84 +1400,27 @@ fn classify_resolved_inner(
     }
 }
 
-/// Load color space definitions from page resources.
-fn load_color_spaces(doc: &PdfDocument, resources: &Object) -> Result<HashMap<String, Object>> {
-    let mut color_spaces = HashMap::new();
-    if let Object::Dictionary(res_dict) = resources {
-        if let Some(cs_obj) = res_dict.get("ColorSpace") {
-            let cs_dict_obj = doc.resolve_object(cs_obj)?;
-            if let Some(cs_dict) = cs_dict_obj.as_dict() {
-                #[expect(
-                    clippy::iter_over_hash_type,
-                    reason = "each colour space is inserted into a map under its own name"
-                )]
-                for (name, o) in cs_dict {
-                    if let Ok(resolved_cs) = doc.resolve_object(o) {
-                        color_spaces.insert(name.clone(), resolved_cs);
-                    }
-                }
-            }
+/// Bring the fonts that `resources` name in reach of a form that starts in the state
+/// `gs`. The font in force there stays the one it is (§8.10.1), whatever font the form
+/// gives its name to: it is held under a name no resource has.
+fn enter_fonts_of_a_form(
+    ctx: &mut SeparationContext<'_>,
+    resources: &Object,
+    holder: Option<ObjectRef>,
+    gs: &mut GraphicsState,
+) -> NamedFonts {
+    let table = ctx.tables.fonts(ctx.doc, resources, holder);
+    if let Some(name) = gs.font_name.as_mut() {
+        if let Some(font) = ctx.fonts.font(name).cloned() {
+            let key = match font.object.as_reference() {
+                Some(font) => super::page_renderer::font_object_key(font),
+                None => format!("\u{1}in force {}", ctx.form_depth),
+            };
+            ctx.fonts.hold(&key, font);
+            *name = key;
         }
     }
-    Ok(color_spaces)
-}
-
-/// The fonts a content stream can show text in, by resource name.
-#[derive(Clone, Default)]
-struct FontsInReach {
-    infos: HashMap<String, Arc<FontInfo>>,
-    /// The font object of each, as the resources give it (mostly a reference).
-    objects: HashMap<String, Object>,
-}
-
-impl FontsInReach {
-    /// Take in the fonts `resources` name, each in place of one already held
-    /// under its name. A font that cannot be read is left out, as the page
-    /// renderer leaves it out.
-    fn add(&mut self, doc: &PdfDocument, resources: &Object) {
-        let fonts = resources
-            .as_dict()
-            .and_then(|resources| resources.get("Font"))
-            .and_then(|fonts| doc.resolve_object(fonts).ok());
-        let Some(fonts) = fonts.as_ref().and_then(Object::as_dict) else {
-            return;
-        };
-        #[expect(
-            clippy::iter_over_hash_type,
-            reason = "each font is inserted into a map under its own name"
-        )]
-        for (name, font) in fonts {
-            self.add_font(doc, name, font);
-        }
-    }
-
-    fn add_font(&mut self, doc: &PdfDocument, name: &str, font: &Object) {
-        if let Ok(info) = doc.get_or_load_font_for_rendering(font) {
-            self.infos.insert(name.to_string(), info);
-            self.objects.insert(name.to_string(), font.clone());
-        }
-    }
-
-    /// Take in the fonts of a form that starts in the state `gs`. The font in
-    /// force there stays the one it is (§8.10.1), whatever font the form gives
-    /// its name to: it is held under a name no resource has.
-    fn add_those_of_a_form(
-        &mut self,
-        doc: &PdfDocument,
-        resources: &Object,
-        gs: &mut GraphicsState,
-    ) {
-        if let Some(name) = gs.font_name.as_mut() {
-            let held = (self.infos.get(name), self.objects.get(name));
-            if let (Some(info), Some(object)) = held {
-                let (info, object) = (Arc::clone(info), object.clone());
-                *name = "\u{1}in force".to_string();
-                self.infos.insert(name.clone(), info);
-                self.objects.insert(name.clone(), object);
-            }
-        }
-        self.add(doc, resources);
-    }
+    ctx.fonts.enter(table.unwrap_or_default())
 }
 
 /// Per-plate routing decision for a single paint operation, after applying
@@ -1696,7 +1685,7 @@ impl ResolvedSide {
 fn resolve_side(
     fill: bool,
     gs: &GraphicsState,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
     fill_components: &[f32],
@@ -1861,7 +1850,7 @@ pub(crate) enum PaintInk {
 pub(crate) fn paint_ink(
     fill: bool,
     gs: &GraphicsState,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     doc: &PdfDocument,
 ) -> PaintInk {
     let side = resolve_side(
@@ -1912,7 +1901,7 @@ pub(crate) fn paint_ink(
 /// a space of another kind.
 pub(crate) fn inks_of_space(
     space: &Object,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     doc: &PdfDocument,
 ) -> Option<Vec<String>> {
     match classify_resolved(space, color_spaces, &Object::Null, doc) {
@@ -1934,7 +1923,7 @@ pub(crate) fn content_holds_inks(
 ) -> bool {
     let content = match reference {
         Some(reference) => doc.decode_stream_with_encryption(pattern, reference),
-        None => pattern.decode_stream_data(),
+        None => doc.stream_data_at(pattern),
     };
     content
         .and_then(|content| parse_content_stream(&content))
@@ -1966,7 +1955,7 @@ fn logical_color_for_side<'a>(
     fill: bool,
     gs: &'a GraphicsState,
     cs: &'a SeparationColorState,
-    color_spaces: &'a HashMap<String, Object>,
+    color_spaces: &'a ColorSpaces,
 ) -> Option<LogicalColor<'a>> {
     let space_name = if fill {
         &gs.fill_color_space
@@ -2042,7 +2031,7 @@ fn paint_through_pipeline(
     base_transform: Transform,
     gs: &GraphicsState,
     cs: &SeparationColorState,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
     clip: Option<&Mask>,
@@ -2110,7 +2099,7 @@ fn paint_through_pipeline(
     };
     // The pipeline currently produces ClipPlan::None because we passed
     // None into resolve(); for the separation walker the active clip
-    // lives on `clip_stack` and is the same mask for every plate. Hand
+    // lives on `clips` and is the same mask for every plate. Hand
     // it through by rebuilding the cmd with a wrapped Arc when present.
     let cmd = if let Some(mask) = clip {
         let mut new = cmd;
@@ -2136,7 +2125,7 @@ fn paint_through_pipeline(
 fn side_uses_pipeline(
     fill: bool,
     gs: &GraphicsState,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
 ) -> bool {
@@ -2173,7 +2162,9 @@ struct SeparationContext<'a> {
     text_rasterizer: &'a TextRasterizer,
     /// The fonts of the stream being walked, then those of the streams that
     /// invoked it.
-    fonts: Arc<FontsInReach>,
+    fonts: Fonts,
+    /// The resource dictionaries read for the page.
+    tables: ReadTables,
     /// OCGs hidden by the document's own `/OCProperties /D` configuration
     /// (ISO 32000-1:2008 §8.11.4), computed exactly as the composite renderer
     /// computes its baseline. Without this the plates counted ink for layers
@@ -2182,7 +2173,7 @@ struct SeparationContext<'a> {
     /// The glyph silhouettes shown in a clipping render mode (Tr 4-7) since
     /// `BT`, as alpha coverage; intersected into the clip at `ET` (§9.3.6). Those
     /// shown outside a text object, which no `ET` ends, are dropped.
-    text_clip: Option<Pixmap>,
+    text_clip: Option<(Pixmap, DeviceRows)>,
     /// The clip levels alive across all frames of the walk: a Form XObject starts
     /// a stack of its own, so the cap on how many masks are kept is counted here,
     /// over the whole render, and not per frame.
@@ -2207,6 +2198,8 @@ struct SeparationContext<'a> {
     type3_depth_reported: bool,
     /// The dictionaries of the Type 3 fonts text was shown in, by object.
     type3_dicts: HashMap<ObjectRef, Arc<Object>>,
+    /// What the walk has read of the page's images.
+    image_reads: ImageReads,
 }
 
 /// How many Form XObject invocations one plate render draws in all (ours; ISO
@@ -2238,7 +2231,7 @@ impl SeparationColorState {
 /// values when entering the space.
 fn initial_components_for_space(
     space_name: &str,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
 ) -> (Vec<f32>, Option<(f32, f32, f32, f32)>) {
@@ -2251,7 +2244,7 @@ fn initial_components_for_space(
         ResolvedSpace::Gray | ResolvedSpace::IccGray => (vec![0.0], None),
         ResolvedSpace::Separation(_) => (vec![1.0], None),
         ResolvedSpace::DeviceN(names) => {
-            let n = names.len().max(1);
+            let n = names.len().clamp(1, crate::limits::MAX_COLOUR_COMPONENTS);
             (vec![1.0; n], None)
         },
         // §8.6.4.2: CalGray, Lab and Indexed start at 0 in each component (Lab's a*, b* at 0 too); CalRGB at 0 0 0.
@@ -2298,12 +2291,13 @@ fn execute_separation_operators(
     operators: &[Operator],
     ctx: &mut SeparationContext<'_>,
     resources: &Object,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     inherited: Option<&InheritedState>,
     target_inks: &[&str],
     initial_clip: Option<Arc<Mask>>,
 ) -> Result<()> {
     debug_assert_eq!(pixmaps.len(), target_inks.len());
+    let _dashes = super::path_rasterizer::PageDashes::begin();
     let mut gs_stack = GraphicsStateStack::new();
     {
         let gs = gs_stack.current_mut();
@@ -2323,25 +2317,26 @@ fn execute_separation_operators(
     let mut color_state_stack: Vec<SeparationColorState> = vec![initial_cs];
     let mut current_path = PathBuilder::new();
     let mut pending_clip: Option<(tiny_skia::Path, FillRule)> = None;
+    let mut deferred_clip: Option<FillRule> = None;
     // §8.10.1: a form (or a Type 3 glyph) is painted under the clip in force
     // where it is invoked; its own clips intersect that one.
-    let mut clip_stack: Vec<Option<std::sync::Arc<Mask>>> = vec![initial_clip];
+    let mut clips = ClipStack::new(initial_clip);
 
     // Pre-resolve ExtGState for the gs cache.
-    let ext_g_state_resolved: Option<Object> = match resources {
+    let ext_g_state_resolved = match resources {
         Object::Dictionary(rd) => rd
             .get("ExtGState")
-            .and_then(|o| ctx.doc.resolve_object(o).ok()),
+            .and_then(|o| ctx.doc.resolve_shared(o).ok()),
         _ => None,
     };
     let ext_g_states: Option<&HashMap<String, Object>> =
-        ext_g_state_resolved.as_ref().and_then(|o| o.as_dict());
+        ext_g_state_resolved.as_deref().and_then(|o| o.as_dict());
     let mut ext_g_state_cache: HashMap<String, ParsedExtGState> = HashMap::new();
 
-    let xobjects_resolved: Option<Object> = match resources {
+    let xobjects_resolved = match resources {
         Object::Dictionary(rd) => rd
             .get("XObject")
-            .and_then(|o| ctx.doc.resolve_object(o).ok()),
+            .and_then(|o| ctx.doc.resolve_shared(o).ok()),
         _ => None,
     };
 
@@ -2452,16 +2447,18 @@ fn execute_separation_operators(
                     .cloned()
                     .unwrap_or_else(SeparationColorState::new);
                 color_state_stack.push(cs);
-                clip_stack.push(clip_stack.last().cloned().unwrap_or(None));
+                clips.save();
                 ctx.clip_levels += 1;
             },
             Operator::RestoreState => {
                 gs_stack.restore();
+                // A `W` that waits for its path is of the state that ends here.
+                deferred_clip = None;
+                pending_clip = None;
                 if color_state_stack.len() > 1 {
                     color_state_stack.pop();
                 }
-                if clip_stack.len() > 1 {
-                    clip_stack.pop();
+                if clips.restore() {
                     ctx.clip_levels = ctx.clip_levels.saturating_sub(1);
                 }
             },
@@ -2653,12 +2650,13 @@ fn execute_separation_operators(
                 if matches!(op, Operator::CloseAndStroke) {
                     current_path.close();
                 }
+                materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_deref());
+                    let clip = clips.mask();
                     if side_uses_pipeline(false, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
                             false,
@@ -2712,7 +2710,7 @@ fn execute_separation_operators(
                 // paint above used the clip that was in force before it.
                 apply_separation_clip(
                     &mut pending_clip,
-                    &mut clip_stack,
+                    &mut clips,
                     ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
@@ -2722,12 +2720,13 @@ fn execute_separation_operators(
                 current_path = PathBuilder::new();
             },
             Operator::Fill => {
+                materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_deref());
+                    let clip = clips.mask();
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
                             true,
@@ -2780,7 +2779,7 @@ fn execute_separation_operators(
                 // paint above used the clip that was in force before it.
                 apply_separation_clip(
                     &mut pending_clip,
-                    &mut clip_stack,
+                    &mut clips,
                     ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
@@ -2790,12 +2789,13 @@ fn execute_separation_operators(
                 current_path = PathBuilder::new();
             },
             Operator::FillEvenOdd => {
+                materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_deref());
+                    let clip = clips.mask();
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
                             true,
@@ -2848,7 +2848,7 @@ fn execute_separation_operators(
                 // paint above used the clip that was in force before it.
                 apply_separation_clip(
                     &mut pending_clip,
-                    &mut clip_stack,
+                    &mut clips,
                     ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
@@ -2862,12 +2862,13 @@ fn execute_separation_operators(
                 if matches!(op, Operator::CloseFillStroke) {
                     current_path.close();
                 }
+                materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_deref());
+                    let clip = clips.mask();
                     // Fill side.
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
@@ -2969,7 +2970,7 @@ fn execute_separation_operators(
                 // paint above used the clip that was in force before it.
                 apply_separation_clip(
                     &mut pending_clip,
-                    &mut clip_stack,
+                    &mut clips,
                     ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
@@ -2983,12 +2984,13 @@ fn execute_separation_operators(
                 if matches!(op, Operator::CloseFillStrokeEvenOdd) {
                     current_path.close();
                 }
+                materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                 if let Some(path) = current_path.finish() {
                     let gs = gs_stack.current();
                     let empty = SeparationColorState::new();
                     let cs = color_state_stack.last().unwrap_or(&empty);
                     let transform = combine_transforms(base_transform, &gs.ctm);
-                    let clip = clip_stack.last().and_then(|c| c.as_deref());
+                    let clip = clips.mask();
                     // Fill side.
                     if side_uses_pipeline(true, gs, color_spaces, resources, ctx.doc) {
                         paint_through_pipeline(
@@ -3090,7 +3092,7 @@ fn execute_separation_operators(
                 // paint above used the clip that was in force before it.
                 apply_separation_clip(
                     &mut pending_clip,
-                    &mut clip_stack,
+                    &mut clips,
                     ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
@@ -3100,9 +3102,10 @@ fn execute_separation_operators(
                 current_path = PathBuilder::new();
             },
             Operator::EndPath => {
+                materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                 apply_separation_clip(
                     &mut pending_clip,
-                    &mut clip_stack,
+                    &mut clips,
                     ctx.clip_levels + 1,
                     pixmap_width,
                     pixmap_height,
@@ -3127,28 +3130,17 @@ fn execute_separation_operators(
             // the ink plates disagreed with the page on every document
             // carrying such a clip — 66 of 3,485 in the measurement that issue
             // recorded. Same helper, so the two cannot diverge again.
-            Operator::ClipNonZero => {
-                if let Some(path) = current_path.clone().finish() {
-                    pending_clip = Some((path, FillRule::Winding));
-                } else if let Some(empty) =
-                    crate::rendering::page_renderer::degenerate_clip_path(&current_path)
-                {
-                    pending_clip = Some((empty, FillRule::Winding));
-                }
-            },
-            Operator::ClipEvenOdd => {
-                if let Some(path) = current_path.clone().finish() {
-                    pending_clip = Some((path, FillRule::EvenOdd));
-                } else if let Some(empty) =
-                    crate::rendering::page_renderer::degenerate_clip_path(&current_path)
-                {
-                    pending_clip = Some((empty, FillRule::EvenOdd));
-                }
-            },
+            //
+            // §8.5.4: the path is taken where the clip takes effect, at the
+            // painting operator.
+            Operator::ClipNonZero => deferred_clip = Some(FillRule::Winding),
+            Operator::ClipEvenOdd => deferred_clip = Some(FillRule::EvenOdd),
 
             // Text object
             Operator::BeginText => {
-                ctx.text_clip = None;
+                if let Some((glyphs, rows)) = ctx.text_clip.take() {
+                    give_back_pixmap(glyphs, rows);
+                }
                 let gs = gs_stack.current_mut();
                 gs.text_matrix = Matrix::identity();
                 gs.text_line_matrix = Matrix::identity();
@@ -3157,28 +3149,8 @@ fn execute_separation_operators(
                 // §9.3.6: the outlines shown in modes 4-7 become the clip, the
                 // intersection with the clip in force. Glyphs with no outline
                 // leave it unchanged.
-                if let Some(coverage) = ctx.text_clip.take() {
-                    let data = coverage.data();
-                    let depth = ctx.clip_levels + 1;
-                    let may_clip = match clip_stack.last_mut() {
-                        Some(slot) => {
-                            may_take_new_clip_mask(slot, depth, coverage.width(), coverage.height())
-                        },
-                        None => false,
-                    };
-                    if may_clip && data.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
-                        if let Some(mut mask) = Mask::new(coverage.width(), coverage.height()) {
-                            let current = clip_stack.last().and_then(|c| c.as_deref());
-                            for (i, d) in mask.data_mut().iter_mut().enumerate() {
-                                let text = u16::from(data[i * 4 + 3]);
-                                let clip = current.map_or(255, |c| u16::from(c.data()[i]));
-                                *d = (text * clip / 255) as u8;
-                            }
-                            if let Some(slot) = clip_stack.last_mut() {
-                                *slot = Some(std::sync::Arc::new(mask));
-                            }
-                        }
-                    }
+                if let Some((glyphs, rows)) = ctx.text_clip.take() {
+                    clips.narrow_to_text(glyphs, rows, ctx.clip_levels + 1);
                 }
             },
 
@@ -3202,9 +3174,9 @@ fn execute_separation_operators(
                 gs_stack.current_mut().render_mode = *render;
             },
             Operator::Tf { font, size } => {
-                let wmode = ctx.fonts.infos.get(font).map(|f| f.wmode).unwrap_or(0);
+                let wmode = ctx.fonts.get(font).map(|f| f.wmode).unwrap_or(0);
                 let gs = gs_stack.current_mut();
-                gs.font_name = Some(font.clone());
+                gs.font_name = Some(crate::limits::name_in_state(font.clone()));
                 gs.font_size = *size;
                 gs.text_wmode = wmode;
             },
@@ -3259,7 +3231,7 @@ fn execute_separation_operators(
                     color_spaces,
                     resources,
                     ctx,
-                    clip_stack.last().and_then(|c| c.as_ref()),
+                    clips.current(),
                     target_inks,
                 )?;
                 gs_stack.current_mut().advance_text_matrix(advance);
@@ -3277,7 +3249,7 @@ fn execute_separation_operators(
                     color_spaces,
                     resources,
                     ctx,
-                    clip_stack.last().and_then(|c| c.as_ref()),
+                    clips.current(),
                     target_inks,
                 )?;
             },
@@ -3297,7 +3269,7 @@ fn execute_separation_operators(
                     color_spaces,
                     resources,
                     ctx,
-                    clip_stack.last().and_then(|c| c.as_ref()),
+                    clips.current(),
                     target_inks,
                 )?;
                 gs_stack.current_mut().advance_text_matrix(advance);
@@ -3324,7 +3296,7 @@ fn execute_separation_operators(
                     color_spaces,
                     resources,
                     ctx,
-                    clip_stack.last().and_then(|c| c.as_ref()),
+                    clips.current(),
                     target_inks,
                 )?;
                 gs_stack.current_mut().advance_text_matrix(advance);
@@ -3356,12 +3328,14 @@ fn execute_separation_operators(
                 // object and held here under a key no resource can have.
                 if let Some((font, size)) = entry.params.font {
                     let key = super::page_renderer::font_object_key(font);
-                    if !ctx.fonts.infos.contains_key(&key) {
-                        let font = Object::Reference(font);
-                        Arc::make_mut(&mut ctx.fonts).add_font(ctx.doc, &key, &font);
+                    if !ctx.fonts.has(&key) {
+                        let object = Object::Reference(font);
+                        if let Some(info) = ctx.tables.font(ctx.doc, &object) {
+                            ctx.fonts.hold(&key, NamedFont { info, object });
+                        }
                     }
                     let gs = gs_stack.current_mut();
-                    gs.text_wmode = ctx.fonts.infos.get(&key).map_or(0, |info| info.wmode);
+                    gs.text_wmode = ctx.fonts.get(&key).map_or(0, |info| info.wmode);
                     gs.font_name = Some(key);
                     gs.font_size = size;
                 }
@@ -3380,6 +3354,9 @@ fn execute_separation_operators(
                     dict: crate::extractors::images::expand_inline_image_dict((**dict).clone()),
                     data: bytes::Bytes::from(data.clone()),
                 };
+                if !ctx.image_reads.take(&image, None, ctx.doc) {
+                    continue;
+                }
                 paint_image_to_plates(
                     pixmaps,
                     "(inline)",
@@ -3391,7 +3368,7 @@ fn execute_separation_operators(
                     color_spaces,
                     resources,
                     ctx,
-                    clip_stack.last().and_then(|c| c.as_deref()),
+                    clips.mask(),
                     target_inks,
                 )?;
             },
@@ -3417,6 +3394,9 @@ fn execute_separation_operators(
                                 {
                                     if subtype == "Image" {
                                         let xobj_ref = xobj_ref_obj.as_reference();
+                                        if !ctx.image_reads.take(&xobj, xobj_ref, ctx.doc) {
+                                            continue;
+                                        }
                                         paint_image_to_plates(
                                             pixmaps,
                                             name,
@@ -3428,7 +3408,7 @@ fn execute_separation_operators(
                                             color_spaces,
                                             resources,
                                             ctx,
-                                            clip_stack.last().and_then(|c| c.as_deref()),
+                                            clips.mask(),
                                             target_inks,
                                         )?;
                                     } else if subtype == "Form" {
@@ -3463,19 +3443,20 @@ fn execute_separation_operators(
                                         let stream_data = if let Some(r) = xobj_ref {
                                             ctx.doc.decode_stream_with_encryption(&xobj, r)?
                                         } else {
-                                            xobj.decode_stream_data()?
+                                            ctx.doc.stream_data_at(&xobj)?
                                         };
 
-                                        let form_resources =
-                                            if let Some(res) = dict.get("Resources") {
-                                                ctx.doc.resolve_object(res)?
-                                            } else {
-                                                resources.clone()
-                                            };
-
-                                        let form_cs = load_color_spaces(ctx.doc, &form_resources)?;
-                                        let mut merged_cs = color_spaces.clone();
-                                        merged_cs.extend(form_cs);
+                                        let holder = holder_of_resources(dict, xobj_ref);
+                                        let own = dict
+                                            .get("Resources")
+                                            .map(|own| ctx.doc.resolve_shared(own))
+                                            .transpose()?;
+                                        let form_resources = own.as_deref().unwrap_or(resources);
+                                        let form_cs = match &own {
+                                            Some(own) => color_spaces
+                                                .within(ctx.tables.spaces(ctx.doc, own, holder)?),
+                                            None => color_spaces.clone(),
+                                        };
 
                                         let form_matrix = parse_form_matrix(dict, ctx.doc);
                                         let gs = gs_stack.current();
@@ -3493,11 +3474,14 @@ fn execute_separation_operators(
                                         // ahead of the form's own operators.
                                         let mut form_ops = form_bbox_clip_ops(dict, ctx.doc);
                                         form_ops.extend(parse_content_stream(&stream_data)?);
-                                        let invoking_fonts = Arc::clone(&ctx.fonts);
-                                        if dict.contains_key("Resources") {
-                                            Arc::make_mut(&mut ctx.fonts).add_those_of_a_form(
-                                                ctx.doc,
-                                                &form_resources,
+                                        // Not held while the forms it draws are drawn.
+                                        drop(stream_data);
+                                        let invoking_fonts = ctx.fonts.by_name();
+                                        if own.is_some() {
+                                            enter_fonts_of_a_form(
+                                                ctx,
+                                                form_resources,
+                                                holder,
                                                 &mut inherited.graphics,
                                             );
                                         }
@@ -3511,14 +3495,14 @@ fn execute_separation_operators(
                                             combined,
                                             &form_ops,
                                             ctx,
-                                            &form_resources,
-                                            &merged_cs,
+                                            form_resources,
+                                            &form_cs,
                                             Some(&inherited),
                                             target_inks,
-                                            clip_stack.last().cloned().flatten(),
+                                            clips.current().cloned(),
                                         );
                                         ctx.text_clip = text_clip;
-                                        ctx.fonts = invoking_fonts;
+                                        ctx.fonts.return_to(invoking_fonts);
                                         ctx.form_depth -= 1;
                                         if xobj_ref.is_some() {
                                             ctx.active_forms.pop();
@@ -3536,7 +3520,7 @@ fn execute_separation_operators(
         }
     }
     // Levels this frame left open (a stream may end inside `q`).
-    ctx.clip_levels = ctx.clip_levels.saturating_sub(clip_stack.len() - 1);
+    ctx.clip_levels = ctx.clip_levels.saturating_sub(clips.saved());
     Ok(())
 }
 
@@ -3555,7 +3539,7 @@ fn render_text_to_plate(
     base_transform: Transform,
     gs_stack: &mut GraphicsStateStack,
     color_state_stack: &[SeparationColorState],
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     ctx: &mut SeparationContext<'_>,
     clip: Option<&Arc<Mask>>,
@@ -3568,16 +3552,20 @@ fn render_text_to_plate(
 
     // §9.6.5: a Type 3 glyph is a content stream, run here as the page
     // renderer runs it; the text rasteriser has no outline for it.
-    if let Some((font_info, font_dict)) = type3_font_of(gs, ctx) {
+    if let Some((font_info, font_dict, font_ref)) = type3_font_of(gs, ctx) {
         let gs = gs.clone();
         let cs = cs.clone();
-        let invoking_fonts = Arc::clone(&ctx.fonts);
+        let invoking_fonts = ctx.fonts.by_name();
         let own = font_dict
             .as_dict()
             .and_then(|font| font.get("Resources"))
-            .and_then(|own| ctx.doc.resolve_object(own).ok());
+            .and_then(|own| ctx.doc.resolve_shared(own).ok());
         if let Some(own) = own {
-            Arc::make_mut(&mut ctx.fonts).add(ctx.doc, &own);
+            let holder = font_dict
+                .as_dict()
+                .and_then(|font| holder_of_resources(font, font_ref));
+            let table = ctx.tables.fonts(ctx.doc, &own, holder);
+            ctx.fonts.enter(table.unwrap_or_default());
         }
         let drawn = render_type3_to_plates(
             pixmaps,
@@ -3592,8 +3580,9 @@ fn render_text_to_plate(
             clip.cloned(),
             &font_info,
             &font_dict,
+            font_ref,
         );
-        ctx.fonts = invoking_fonts;
+        ctx.fonts.return_to(invoking_fonts);
         drawn?;
         return Ok(super::text_rasterizer::measure_text_bytes(text, &gs, Some(&font_info)));
     }
@@ -3603,25 +3592,21 @@ fn render_text_to_plate(
     if gs.render_mode >= 4 {
         if let Some(first) = pixmaps.first() {
             if ctx.text_clip.is_none() {
-                ctx.text_clip = Pixmap::new(first.width(), first.height());
+                ctx.text_clip =
+                    clear_pixmap(first.width(), first.height()).map(|scratch| (scratch, NO_ROWS));
             }
-            if let Some(scratch) = ctx.text_clip.as_mut() {
+            if let Some((scratch, rows)) = ctx.text_clip.as_mut() {
                 let mut cov = gs.clone();
                 cov.render_mode = 0;
                 cov.fill_alpha = 1.0;
                 cov.fill_color_rgb = (0.0, 0.0, 0.0);
                 cov.blend_mode = "Normal".to_string();
-                let _ = ctx.text_rasterizer.render_text(
-                    scratch,
-                    text,
-                    transform,
-                    &cov,
-                    None,
-                    resources,
-                    ctx.doc,
-                    None,
-                    &ctx.fonts.infos,
-                );
+                let inked = rows_inked_by(|| {
+                    let _ = ctx.text_rasterizer.render_text(
+                        scratch, text, transform, &cov, None, resources, ctx.doc, None, &ctx.fonts,
+                    );
+                });
+                *rows = both_rows(*rows, inked);
             }
         }
     }
@@ -3629,7 +3614,7 @@ fn render_text_to_plate(
     // Render mode 3 = invisible text; mode 7 = clip-only, no paint (§9.3.6,
     // WS1.5). Both advance the text matrix but skip painting.
     if gs.render_mode == 3 || gs.render_mode == 7 {
-        return Ok(ctx.text_rasterizer.measure_text(text, gs, &ctx.fonts.infos));
+        return Ok(ctx.text_rasterizer.measure_text(text, gs, &ctx.fonts));
     }
 
     // §9.3.6: the render mode says which sides paint; each side reaches a
@@ -3701,7 +3686,7 @@ fn render_text_to_plate(
             resources,
             ctx.doc,
             clip.map(|c| c.as_ref()),
-            &ctx.fonts.infos,
+            &ctx.fonts,
         )?;
     }
 
@@ -3709,7 +3694,7 @@ fn render_text_to_plate(
     // the plates paint. The painter's own advance does not follow a Type 3
     // font's glyph widths, so a run that inked some plate put the next
     // string short of its place.
-    Ok(ctx.text_rasterizer.measure_text(text, gs, &ctx.fonts.infos))
+    Ok(ctx.text_rasterizer.measure_text(text, gs, &ctx.fonts))
 }
 
 /// Run the glyph description of each code of `text`, in the Type 3 font of
@@ -3733,13 +3718,14 @@ fn render_type3_to_plates(
     base_transform: Transform,
     gs: &GraphicsState,
     cs: &SeparationColorState,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     ctx: &mut SeparationContext<'_>,
     target_inks: &[&str],
     clip: Option<Arc<Mask>>,
     font_info: &FontInfo,
     font_dict: &Object,
+    font_ref: Option<ObjectRef>,
 ) -> Result<()> {
     if gs.render_mode == 3 {
         return Ok(());
@@ -3770,8 +3756,13 @@ fn render_type3_to_plates(
         .get("Resources")
         .and_then(|o| doc.resolve_object(o).ok())
         .unwrap_or_else(|| resources.clone());
-    let mut glyph_cs = color_spaces.clone();
-    glyph_cs.extend(load_color_spaces(doc, &font_resources)?);
+    let glyph_cs = match font_dict.contains_key("Resources") {
+        true => {
+            let holder = holder_of_resources(font_dict, font_ref);
+            color_spaces.within(ctx.tables.spaces(doc, &font_resources, holder)?)
+        },
+        false => color_spaces.clone(),
+    };
 
     let tm = &gs.text_matrix;
     let combined_base = combine_transforms(base_transform, &gs.ctm)
@@ -3890,13 +3881,13 @@ fn render_type3_to_plates(
 fn type3_font_of(
     gs: &GraphicsState,
     ctx: &mut SeparationContext<'_>,
-) -> Option<(Arc<FontInfo>, Arc<Object>)> {
+) -> Option<(Arc<FontInfo>, Arc<Object>, Option<ObjectRef>)> {
     let name = gs.font_name.as_deref()?;
-    let info = ctx.fonts.infos.get(name)?;
+    let info = ctx.fonts.get(name)?;
     if info.subtype != "Type3" {
         return None;
     }
-    let object = ctx.fonts.objects.get(name)?;
+    let object = &ctx.fonts.font(name)?.object;
     let reference = object.as_reference();
     let known = reference.and_then(|r| ctx.type3_dicts.get(&r)).cloned();
     let dict = match known {
@@ -3907,7 +3898,7 @@ fn type3_font_of(
     if let Some(r) = reference {
         ctx.type3_dicts.insert(r, Arc::clone(&dict));
     }
-    Some((info, dict))
+    Some((info, dict, reference))
 }
 
 /// Whether `op` sets a colour or a colour space (§8.6.8, Table 74): the
@@ -3942,7 +3933,7 @@ fn render_tj_to_plate(
     base_transform: Transform,
     gs_stack: &mut GraphicsStateStack,
     color_state_stack: &[SeparationColorState],
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     ctx: &mut SeparationContext<'_>,
     clip: Option<&Arc<Mask>>,
@@ -4070,9 +4061,16 @@ pub(crate) fn stroke_separation(
     let adjusted = super::path_rasterizer::adjusted_stroke(path, transform, gs);
     let (draw_path, draw_transform, width, dash) = match &adjusted {
         Some((p, w, scale)) => {
-            (p, Transform::identity(), *w, super::path_rasterizer::stroke_dash(gs, *scale))
+            let device = Transform::identity();
+            let dash = super::path_rasterizer::stroke_dash(gs, *scale, p, *w, device);
+            (p, device, *w, dash)
         },
-        None => (path, transform, gs.line_width, super::path_rasterizer::stroke_dash(gs, 1.0)),
+        None => (
+            path,
+            transform,
+            gs.line_width,
+            super::path_rasterizer::stroke_dash(gs, 1.0, path, gs.line_width, transform),
+        ),
     };
     let mut stroke = tiny_skia::Stroke::default();
     stroke.width = width;
@@ -4107,7 +4105,7 @@ pub(crate) fn stroke_separation(
 /// shared). So we build it once and store it on the shared clip stack.
 fn apply_separation_clip(
     pending: &mut Option<(tiny_skia::Path, FillRule)>,
-    clip_stack: &mut Vec<Option<std::sync::Arc<Mask>>>,
+    clips: &mut ClipStack,
     depth: usize,
     pixmap_width: u32,
     pixmap_height: u32,
@@ -4130,46 +4128,19 @@ fn apply_separation_clip(
             return;
         }
 
-        // Each saved level whose clip narrows keeps a page-sized mask so that
-        // `Q` restores the enclosing one; a stream nesting hundreds of levels
-        // held hundreds of them (about 295 MB for 600). `q` now shares the
-        // enclosing mask instead of copying it, and past the depth the page
-        // renderer keeps a clip that would need a new mask gets one shared empty
-        // mask: nothing deeper is painted (a limit errs towards painting less)
-        // and the loss is reported.
-        let Some(slot) = clip_stack.last_mut() else {
-            return;
-        };
-        if !may_take_new_clip_mask(slot, depth, pixmap_width, pixmap_height) {
+        let size = (pixmap_width, pixmap_height);
+        if !clips.may_narrow(depth, size) {
             return;
         }
 
-        if let Some(path_transformed) = path.transform(transform) {
+        if let Some(path) = path.transform(transform) {
             // A rectangle over the whole plate clips nothing: its mask is
             // opaque everywhere, so intersecting with it leaves the clip as it
             // is. A form's bounding box usually is one, and building a
             // page-sized mask for each of thousands of forms only to keep the
             // clip unchanged was most of the cost of drawing them.
-            if rect_covers_plate(&path_transformed, pixmap_width, pixmap_height) {
-                return;
-            }
-            let Some(mut new_mask) = Mask::new(pixmap_width, pixmap_height) else {
-                return;
-            };
-            new_mask.fill_path(&path_transformed, fill_rule, true, Transform::identity());
-
-            // The result is a fresh mask, never a write through the handle: the
-            // handle may still be the enclosing level's.
-            if let Some(current_mask) = slot.as_deref() {
-                let mut combined = current_mask.clone();
-                let combined_data = combined.data_mut();
-                let new_data = new_mask.data();
-                for i in 0..combined_data.len() {
-                    combined_data[i] = ((combined_data[i] as u32 * new_data[i] as u32) / 255) as u8;
-                }
-                *slot = Some(std::sync::Arc::new(combined));
-            } else {
-                *slot = Some(std::sync::Arc::new(new_mask));
+            if !rect_covers_plate(&path, pixmap_width, pixmap_height) {
+                clips.narrow(&path, fill_rule, Transform::identity(), size, product_rounded_down);
             }
         }
     }
@@ -4219,40 +4190,6 @@ fn rect_covers_plate(path: &tiny_skia::Path, width: u32, height: u32) -> bool {
         && b.top() <= 0.0
         && b.right() >= width as f32
         && b.bottom() >= height as f32
-}
-
-/// Whether the clip level `slot` may take a mask of its own at graphics-state
-/// `depth` (counted over every frame of the walk). Past the depth the page
-/// renderer keeps, a clip that would need a new mask gets one shared empty mask
-/// instead: nothing deeper is painted (a limit errs towards painting less) and
-/// the loss is reported. Returns `false` in that case; the slot is then set.
-fn may_take_new_clip_mask(
-    slot: &mut Option<std::sync::Arc<Mask>>,
-    depth: usize,
-    width: u32,
-    height: u32,
-) -> bool {
-    let max_depth = super::page_renderer::max_clip_mask_depth(width, height);
-    let needs_new_mask = slot
-        .as_ref()
-        .is_none_or(|m| std::sync::Arc::strong_count(m) > 1);
-    if depth <= max_depth || !needs_new_mask {
-        return true;
-    }
-    let empty = super::page_renderer::shared_empty_mask(width, height);
-    if !slot
-        .as_ref()
-        .zip(empty.as_ref())
-        .is_some_and(|(a, b)| std::sync::Arc::ptr_eq(a, b))
-    {
-        super::page_renderer::report_skipped(format!(
-            "a clipping path nested {depth} graphics states deep, past the \
-             {max_depth} that are kept, is not applied; what it encloses is \
-             not painted"
-        ));
-    }
-    *slot = empty;
-    false
 }
 
 /// The operators that clip a form to its `/BBox` (`x y w h re W n`), empty
@@ -4323,7 +4260,7 @@ fn combine_transforms(base: Transform, ctm: &Matrix) -> Transform {
 /// - An indirect reference to either of the above — resolved first.
 fn resolve_image_color_space(
     image_dict: &HashMap<String, Object>,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
 ) -> ResolvedSpace {
@@ -4520,7 +4457,7 @@ fn paint_image_to_plates(
     base_transform: Transform,
     gs_stack: &GraphicsStateStack,
     color_state: Option<&SeparationColorState>,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     ctx: &SeparationContext<'_>,
     clip: Option<&Mask>,
@@ -4579,7 +4516,7 @@ pub(crate) fn image_ink_planes(
     image: (&str, &Object, Option<ObjectRef>),
     transform: Transform,
     gs: &GraphicsState,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     clip: Option<&Mask>,
     spots: &[String],
@@ -4643,7 +4580,7 @@ pub(crate) fn image_ink_planes(
 /// a palette of them, or in samples that are not read as tints.
 pub(crate) fn image_holds_inks(
     image: &Object,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
 ) -> bool {
@@ -4759,14 +4696,14 @@ fn paint_sampled_image_to_plates(
     (name, xobject, obj_ref): (&str, &Object, Option<ObjectRef>),
     transform: Transform,
     gs: &GraphicsState,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     doc: &PdfDocument,
     clip: Option<&Mask>,
     target_inks: &[&str],
 ) -> Result<bool> {
     use crate::extractors::images::{
-        extract_image_ink_tints, ColorSpace as PdfCs, ImageData, PixelFormat,
+        ink_tints_from_named_spaces, ColorSpace as PdfCs, ImageData, PixelFormat,
     };
 
     let Some(dict) = xobject.as_dict() else {
@@ -4812,8 +4749,10 @@ fn paint_sampled_image_to_plates(
     // The plates want the stream's ink tints, not the tint transform's
     // colour: each plate is one ink and the sample is its coverage.
     let sampled = plain.as_ref().unwrap_or(xobject);
-    let known_spaces = palette.is_none().then_some(color_spaces);
-    let pdf_image = match extract_image_ink_tints(Some(doc), sampled, obj_ref, known_spaces) {
+    let known_spaces = palette
+        .is_none()
+        .then_some::<&dyn NamedSpaces>(color_spaces);
+    let pdf_image = match ink_tints_from_named_spaces(Some(doc), sampled, obj_ref, known_spaces) {
         Ok(img) => img,
         Err(e) => {
             super::page_renderer::report_skipped(format!("Skipping image XObject '{name}': {e}"));
@@ -5175,7 +5114,7 @@ fn paint_image_mask_to_plates(
     base_transform: Transform,
     gs_stack: &GraphicsStateStack,
     color_state: Option<&SeparationColorState>,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
     resources: &Object,
     ctx: &SeparationContext<'_>,
     clip: Option<&Mask>,

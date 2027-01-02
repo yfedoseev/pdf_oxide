@@ -49,10 +49,12 @@ impl GfmTable {
         let mut rows = Vec::new();
         for line in &lines[2..] {
             if let Some(row) = Self::parse_row(line) {
-                // Pad or truncate row to match header column count
-                let mut padded_row = row;
-                padded_row.resize(headers.len(), String::new());
-                rows.push(padded_row);
+                // The cells past the header's are left out. A row with fewer
+                // stays short: filling it would cost the width of the table
+                // for every line of a few bytes.
+                let mut row = row;
+                row.truncate(headers.len());
+                rows.push(row);
             }
         }
 
@@ -610,8 +612,8 @@ impl Pdf {
     ) -> Result<Self> {
         use crate::extractors::warnings::{push_global_warning, Warning, WarningCategory};
         use crate::html_css::css::{
-            apply_inline_declarations, cascade, parse_stylesheet, resolve_stylesheet, MediaContext,
-            Rule, SrcEntry, Stylesheet,
+            apply_inline_declarations, cascade_for_conversion, parse_stylesheet,
+            resolve_stylesheet, MediaContext, Rule, SrcEntry, Stylesheet,
         };
         use crate::html_css::html::{extract_stylesheets, parse_document, StylesheetSource};
         use crate::html_css::layout::{build_box_tree, run_layout_with, ContentHooks};
@@ -697,7 +699,7 @@ impl Pdf {
                 return Some(styles.clone());
             }
             let element = dom.element(elem_id)?;
-            let mut styles = cascade(&stylesheet, element, None);
+            let mut styles = cascade_for_conversion(&stylesheet, element, None);
             if let crate::html_css::html::NodeKind::Element { attrs, .. } = &dom.node(elem_id).kind
             {
                 let inline = attrs
@@ -1467,7 +1469,7 @@ impl Pdf {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             let options = ConversionOptions::default();
-            editor.source_mut().to_markdown(page, &options)
+            editor.as_edited()?.to_markdown(page, &options)
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),
@@ -1480,7 +1482,7 @@ impl Pdf {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             let options = ConversionOptions::default();
-            editor.source_mut().to_html(page, &options)
+            editor.as_edited()?.to_html(page, &options)
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),
@@ -1492,7 +1494,7 @@ impl Pdf {
     pub fn to_text(&mut self, page: usize) -> Result<String> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_text(page)
+            editor.as_edited()?.extract_text(page)
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),
@@ -1504,7 +1506,7 @@ impl Pdf {
     pub fn extract_spans(&mut self, page: usize) -> Result<Vec<crate::layout::TextSpan>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_spans(page)
+            editor.as_edited()?.extract_spans(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1514,7 +1516,7 @@ impl Pdf {
     pub fn extract_chars(&mut self, page: usize) -> Result<Vec<crate::layout::TextChar>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_chars(page)
+            editor.as_edited()?.extract_chars(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1524,7 +1526,7 @@ impl Pdf {
     pub fn extract_words(&mut self, page: usize) -> Result<Vec<crate::layout::Word>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_words(page)
+            editor.as_edited()?.extract_words(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1534,7 +1536,7 @@ impl Pdf {
     pub fn extract_text_lines(&mut self, page: usize) -> Result<Vec<crate::layout::TextLine>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_text_lines(page)
+            editor.as_edited()?.extract_text_lines(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1544,7 +1546,7 @@ impl Pdf {
     pub fn extract_rects(&mut self, page: usize) -> Result<Vec<crate::elements::PathContent>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_rects(page)
+            editor.as_edited()?.extract_rects(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1554,7 +1556,7 @@ impl Pdf {
     pub fn extract_lines(&mut self, page: usize) -> Result<Vec<crate::elements::PathContent>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_lines(page)
+            editor.as_edited()?.extract_lines(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1567,7 +1569,7 @@ impl Pdf {
     ) -> Result<Vec<crate::structure::table_extractor::Table>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_tables(page)
+            editor.as_edited()?.extract_tables(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1581,7 +1583,7 @@ impl Pdf {
     ) -> Result<Vec<crate::structure::table_extractor::Table>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_tables_with_config(page, config)
+            editor.as_edited()?.extract_tables_with_config(page, config)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1596,7 +1598,7 @@ impl Pdf {
     ) -> Result<String> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_text_in_rect(page, region, mode)
+            editor.as_edited()?.extract_text_in_rect(page, region, mode)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1612,7 +1614,7 @@ impl Pdf {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor
-                .source_mut()
+                .as_edited()?
                 .extract_words_in_rect(page, region, mode)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
@@ -1629,7 +1631,7 @@ impl Pdf {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor
-                .source_mut()
+                .as_edited()?
                 .extract_text_lines_in_rect(page, region, mode)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
@@ -1646,7 +1648,7 @@ impl Pdf {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
             editor
-                .source_mut()
+                .as_edited()?
                 .extract_chars_in_rect(page, region, mode)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
@@ -1661,7 +1663,7 @@ impl Pdf {
     ) -> Result<Vec<crate::extractors::PdfImage>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_images_in_rect(page, region)
+            editor.as_edited()?.extract_images_in_rect(page, region)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1675,7 +1677,7 @@ impl Pdf {
     ) -> Result<Vec<crate::structure::table_extractor::Table>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_tables_in_rect(page, region)
+            editor.as_edited()?.extract_tables_in_rect(page, region)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1685,7 +1687,7 @@ impl Pdf {
     pub fn extract_images(&mut self, page: usize) -> Result<Vec<crate::extractors::PdfImage>> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            editor.source_mut().extract_images(page)
+            editor.as_edited()?.extract_images(page)
         } else {
             Err(Error::InvalidOperation("No document loaded".to_string()))
         }
@@ -1769,7 +1771,7 @@ impl Pdf {
     ) -> Result<crate::rendering::RenderedImage> {
         self.ensure_editor()?;
         if let Some(ref mut editor) = self.editor {
-            crate::rendering::render_page(editor.source(), page_index, options)
+            crate::rendering::render_page(editor.as_edited()?, page_index, options)
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() or create one from content.".to_string(),
@@ -1845,7 +1847,7 @@ impl Pdf {
         use crate::search::{SearchOptions, TextSearcher};
 
         if let Some(ref mut editor) = self.editor {
-            TextSearcher::search(editor.source_mut(), pattern, &SearchOptions::default())
+            TextSearcher::search(editor.as_edited()?, pattern, &SearchOptions::default())
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),
@@ -1878,7 +1880,7 @@ impl Pdf {
         use crate::search::TextSearcher;
 
         if let Some(ref mut editor) = self.editor {
-            TextSearcher::search(editor.source_mut(), pattern, &options)
+            TextSearcher::search(editor.as_edited()?, pattern, &options)
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),
@@ -1902,7 +1904,7 @@ impl Pdf {
             let regex = regex::RegexBuilder::new(pattern)
                 .build()
                 .map_err(|e| Error::InvalidPdf(format!("Invalid regex pattern: {}", e)))?;
-            TextSearcher::search_page(editor.source_mut(), page, &regex, &SearchOptions::default())
+            TextSearcher::search_page(editor.as_edited()?, page, &regex, &SearchOptions::default())
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),
@@ -1994,7 +1996,7 @@ impl Pdf {
                 if i > 0 {
                     content.push_str("\n\n---\n\n");
                 }
-                content.push_str(&editor.source_mut().to_markdown(i, &options)?);
+                content.push_str(&editor.as_edited()?.to_markdown(i, &options)?);
             }
 
             fs::write(path, content)?;
@@ -2015,18 +2017,18 @@ impl Pdf {
 
     /// Convert to PDF bytes, consuming the Pdf.
     ///
-    /// For opened PDFs, this serializes the document to bytes. A failure
-    /// there cannot be returned: it is logged as an error and the result is
-    /// empty. Call [`Self::to_bytes`] to have the error itself.
+    /// For PDFs that were opened or edited, this serializes the document to
+    /// bytes. A failure there cannot be returned: it is logged as an error and
+    /// the result is empty, never the document as it was before the edits. Call
+    /// [`Self::to_bytes`] to have the error itself.
     pub fn into_bytes(mut self) -> Vec<u8> {
-        if self.editor.is_some() && self.bytes.is_empty() {
-            // Opened PDF - serialize it
-            match self.to_bytes() {
-                Ok(bytes) => return bytes,
-                Err(e) => log::error!("into_bytes: the document could not be serialized: {e}"),
-            }
+        if self.editor.is_none() {
+            return self.bytes;
         }
-        self.bytes
+        self.to_bytes().unwrap_or_else(|e| {
+            log::error!("into_bytes: the document could not be serialized: {e}");
+            Vec::new()
+        })
     }
 
     /// Get the document as bytes.
@@ -2917,7 +2919,7 @@ impl Pdf {
         use crate::extractors::page_labels::PageLabelExtractor;
 
         if let Some(ref mut editor) = self.editor {
-            PageLabelExtractor::extract(editor.source_mut())
+            PageLabelExtractor::extract(editor.as_edited()?)
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),
@@ -2941,8 +2943,14 @@ impl Pdf {
     pub fn page_label(&mut self, page: usize) -> Result<String> {
         use crate::extractors::page_labels::PageLabelExtractor;
 
-        let ranges = self.page_labels()?;
-        Ok(PageLabelExtractor::get_label(&ranges, page))
+        self.ensure_editor()?;
+        if let Some(editor) = &mut self.editor {
+            if let Some(ranges) = editor.as_edited()?.page_label_ranges() {
+                return Ok(PageLabelExtractor::get_label(&ranges, page));
+            }
+        }
+        // Read again for what is wrong with them.
+        Ok(PageLabelExtractor::get_label(&self.page_labels()?, page))
     }
 
     /// Get labels for all pages in the document.
@@ -2991,7 +2999,7 @@ impl Pdf {
         use crate::extractors::xmp::XmpExtractor;
 
         if let Some(ref mut editor) = self.editor {
-            XmpExtractor::extract(editor.source_mut())
+            XmpExtractor::extract(editor.as_edited()?)
         } else {
             Err(Error::InvalidOperation(
                 "No document loaded. Use Pdf::open() to load a PDF.".to_string(),

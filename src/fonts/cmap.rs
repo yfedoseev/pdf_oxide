@@ -973,27 +973,33 @@ enum BfSectionKind {
 
 /// Yield `beginbfchar` and `beginbfrange` sections in the order they appear in
 /// the CMap stream, so that callers can process them with document-order,
-/// last-wins semantics (matching pdf.js, MuPDF, and Poppler).
+/// last-wins semantics.
 fn bf_sections_in_document_order(content: &str) -> impl Iterator<Item = (BfSectionKind, &str)> {
     let mut remaining = content;
-    std::iter::from_fn(move || {
-        loop {
-            let pos = remaining.find("beginbf")?;
-            let after = &remaining[pos + "beginbf".len()..];
+    // Whether an end marker of the kind is left: a search for one that is not
+    // reads to the end, and is not made again for every section begun.
+    let (mut chars_end, mut ranges_end) = (true, true);
+    std::iter::from_fn(move || loop {
+        let pos = remaining.find("beginbf")?;
+        let after = &remaining[pos + "beginbf".len()..];
+        remaining = after;
 
-            if let Some(body) = after.strip_prefix("char") {
-                if let Some(end) = body.find("endbfchar") {
-                    remaining = &body[end + "endbfchar".len()..];
-                    return Some((BfSectionKind::Char, &body[..end]));
-                }
-            } else if let Some(body) = after.strip_prefix("range") {
-                if let Some(end) = body.find("endbfrange") {
-                    remaining = &body[end + "endbfrange".len()..];
-                    return Some((BfSectionKind::Range, &body[..end]));
-                }
-            }
-            // Unrecognised "beginbf…" token or missing end marker; skip past it.
-            remaining = after;
+        let (kind, body, marker, has_end) = if let Some(body) = after.strip_prefix("char") {
+            (BfSectionKind::Char, body, "endbfchar", &mut chars_end)
+        } else if let Some(body) = after.strip_prefix("range") {
+            (BfSectionKind::Range, body, "endbfrange", &mut ranges_end)
+        } else {
+            continue;
+        };
+        if !*has_end {
+            continue;
+        }
+        match body.find(marker) {
+            Some(end) => {
+                remaining = &body[end + marker.len()..];
+                return Some((kind, &body[..end]));
+            },
+            None => *has_end = false,
         }
     })
 }
@@ -1179,6 +1185,10 @@ fn bfchar_pairs<P: ToUnicodePatterns>(line: &str) -> Vec<(u32, String)> {
 /// and a lookup's cost grows with overlapping ones.
 const MAX_NOTDEF_ENTRIES: usize = 4096;
 
+/// The digits of the longest string a range maps its codes to, 512 bytes (§9.10.3):
+/// each of the codes has it whole.
+const MAX_DST_DIGITS: usize = 1024;
+
 /// How many codes one `bfrange` or `notdefrange` maps at most.
 ///
 /// **This limit is ours, not the specification's.** §9.10.3 keeps a range
@@ -1231,10 +1241,10 @@ fn bfrange_mappings<P: ToUnicodePatterns>(line: &str, limit: u32) -> Option<Vec<
         // code points (for ligatures). A member that is not hexadecimal
         // keeps its slot and maps nothing: the members after it still stand
         // at their own codes.
-        let dst_hexes: Vec<Option<String>> = members
+        let stated = members.len();
+        let dst_hexes = members
             .into_iter()
-            .map(|member| hex_digits(member).filter(|s| !s.is_empty()))
-            .collect();
+            .map(|member| hex_digits(member).filter(|s| !s.is_empty()));
 
         let mut result = Vec::new();
         // Both ends come from the file: a reversed range maps nothing, and
@@ -1248,21 +1258,17 @@ fn bfrange_mappings<P: ToUnicodePatterns>(line: &str, limit: u32) -> Option<Vec<
         // The array must have exactly (end - start + 1) entries.
         // Current behavior (lenient): Use what's available, ignore extras/missing.
         // Proper strict mode: Should fail if array size doesn't match range_size.
-        if dst_hexes.len() != range_size {
+        if stated != range_size {
             log::warn!(
                 "ToUnicode bfrange array size mismatch: expected {} entries for range 0x{:X}-0x{:X}, got {}",
                 range_size,
                 start,
                 end,
-                dst_hexes.len()
+                stated
             );
         }
 
-        for (i, dst_hex) in dst_hexes
-            .iter()
-            .take(range_size.min(limit as usize))
-            .enumerate()
-        {
+        for (i, dst_hex) in dst_hexes.take(range_size.min(limit as usize)).enumerate() {
             let Some(src) = u32::try_from(i).ok().and_then(|i| start.checked_add(i)) else {
                 break;
             };
@@ -1339,6 +1345,14 @@ fn bfrange_mappings<P: ToUnicodePatterns>(line: &str, limit: u32) -> Option<Vec<
         // counts as one. A first unit of zero is padding (`00000041`).
         let multi_unit = dst_start_str.len() > 8
             || (dst_start_str.len() == 8 && !dst_start_str.starts_with("0000"));
+        if dst_start_str.len() > MAX_DST_DIGITS {
+            log::warn!(
+                "ToUnicode bfrange from {start_str} maps to a string of more than {} bytes; it \
+                 is left out",
+                MAX_DST_DIGITS / 2
+            );
+            return None;
+        }
         if multi_unit {
             let text = decode_utf16_hex(&dst_start_str)?;
             let mut chars = text.chars();
@@ -1701,11 +1715,6 @@ impl CidCMap {
         self
     }
 
-    /// Whether this CMap reads unmapped codes through a base.
-    pub(crate) fn has_base(&self) -> bool {
-        self.base.is_some()
-    }
-
     /// Whether the stream carried any entry at all, here or in its base.
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
@@ -1717,6 +1726,8 @@ impl CidCMap {
     pub fn retained_bytes(&self) -> usize {
         self.chars.len() * 16
             + self.ranges.len() * 12
+            + self.notdef.len() * 16
+            + self.codespaces.len() * 12
             + self.base.as_ref().map_or(0, |b| b.retained_bytes())
     }
 }

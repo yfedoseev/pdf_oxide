@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use super::policy::{AlgorithmId, SecurityPolicy};
+use super::policy::{AlgorithmId, AlgorithmUse, SecurityPolicy};
 use super::provider::CryptoProvider;
 use super::rust_provider::RustCryptoProvider;
 
@@ -133,6 +133,22 @@ pub fn active_policy() -> &'static SecurityPolicy {
 /// [`set_policy`] or lazily by a previous [`active_policy`] call).
 pub fn is_policy_set() -> bool {
     ACTIVE_POLICY.get().is_some()
+}
+
+/// Notes that `alg` is asked for, and refuses it when the active policy
+/// denies it for `use_`.
+pub(crate) fn ensure_allowed(alg: AlgorithmId, use_: AlgorithmUse) -> crate::error::Result<()> {
+    record_algorithm_use(alg);
+    let policy = active_policy();
+    if policy.allows(alg, use_) {
+        return Ok(());
+    }
+    Err(crate::error::Error::Unsupported(format!(
+        "the active crypto SecurityPolicy (mode={}) denies {} for {}",
+        policy.mode().token(),
+        alg.token(),
+        use_.token()
+    )))
 }
 
 /// Process-wide crypto inventory: bit `AlgorithmId::index()` is set

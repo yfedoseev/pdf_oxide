@@ -450,3 +450,14 @@ fn a_fragments_first_element_background_is_not_the_canvas() {
         "a paragraph's background stays on the paragraph; got:\n{content}"
     );
 }
+
+/// What is left of the generated text goes out in whole characters.
+#[test]
+fn test_generated_text_is_painted_up_to_its_limit() {
+    let mut generated = GeneratedContent {
+        pages: std::collections::HashMap::new(),
+        left: 6,
+    };
+    let taken = ["abc", "éé", "é", "xy", "z"].map(|text| generated.take(text));
+    assert_eq!(taken, ["abc", "é", "", "x", ""]);
+}

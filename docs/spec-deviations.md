@@ -36,6 +36,7 @@ Add an entry whenever a new departure is confirmed. Each entry must point at cod
 - **What the library does:**
   - In a file with a single revision, an object marked free while its `N G obj` body is still present is read as damage to the table. `PdfDocument::load_object` (`src/document.rs`) recovers the body, first from a scan of the file, then from the object streams (`recover_from_object_streams`).
   - An object that an incremental update frees is null, as the clauses say.
+  - A redaction of a page drawn with an object read in this way is refused: another reader takes the object for null and may show the text elsewhere (`refuse_reading_past_the_table`, `src/editor/document_editor.rs`).
 - **Why:** §7.5.6 lets a reader reconstruct a damaged cross-reference table, and a single table that marks a present object free is the usual shape of such damage. An update that frees an object is a deletion, and the deleted object stays deleted.
 - **Option:** none.
 - **Tests:**

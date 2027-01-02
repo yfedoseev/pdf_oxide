@@ -2,6 +2,56 @@
 
 All notable changes to PDFOxide are documented here.
 
+## [0.3.84] - 2027-01-03
+
+> Safer reading of damaged and hostile files, redaction that refuses what it cannot tell, signing that refuses what it cannot extend, and much less time on crowded pages
+
+This version is the result of a security review of the whole library, which began with the findings of Anthropic's OSS Scanner. Files made to cost much time or memory are now read within limits, and an operation that could not be carried out fully says so instead of giving a result that looks complete. An upgrade is recommended wherever files from others are opened. What is left out at a limit is named by a warning in `structured_warnings` in most cases; where a result would be wrong without it, the call is an error.
+
+### Changed
+
+- **Redaction refuses a page whose content it cannot place.** Text in a font it cannot measure, damaged content, and whatever else has a place or an extent it cannot tell are an error. So is a page drawn with an object that the file's cross-reference table does not have in use, which other readers leave out: save the document and redact the saved file.
+- **Text beside a redacted area moves up to it.**
+- **Signing refuses a file it cannot extend safely:** one whose last object nothing ends, and one whose cross-reference table points past its end.
+- **The check of a signature is stricter about what was signed.** `covers_whole_document` is false when the signature leaves out more than its own value, and a signature that was accepted before may not be now.
+- **An incremental save of an encrypted document is refused** where its streams and strings use different crypt filters, and together with a new encryption.
+- **The crypto policy is asked for every algorithm a file uses,** also for keys that need MD5, for crypt filters of single streams and for an incremental update.
+- **`save` into a device or a pipe writes to it** and does not put a file in its place.
+- **A time stamp token has to sign time stamp content,** and one whose authority has a name of more than 256 attributes is refused.
+- **More of the file names that Windows keeps for devices are changed** when they are written out.
+- **The box of a run of text reaches over the glyphs the pen went back over,** when they are more than its last one.
+- **A field is found by its whole name,** and a field that was edited is listed once.
+- **Colour spaces of more than 32 colorants are drawn in grey.** That is the most a PDF may have (ISO 32000-1, Annex C).
+- **The list of a validation ends at 100,000 findings,** and a fault of PDF/X, or one in a list that several pages share, is counted once.
+- **Several numbers between two strings of a `TJ` array give one space,** not one for each.
+- **HTML to PDF: generated content and list markers are painted once** for a box that goes over several pages, and `:has()` inside `:has()` is not a valid selector, as CSS says.
+
+### Fixed
+
+- **A spot colour that overprints is shown on a page with a CMYK output intent.** Text in such a colour was missing from the picture of the page.
+- **Reading order, Markdown and HTML of pages with very many short runs take time about in proportion to the runs.** Several steps compared each run with every other.
+- **A gradient, a pattern's graphics state and a colour palette are read once for a page,** however often they are painted.
+- **Mesh gradients in the patterns of a password-protected file are drawn.**
+- **Erased and redacted areas are not shown in the pictures of a Word, PowerPoint or Excel export,** and the forms and pictures of a password-protected document are in it.
+- **Text that touches an edited piece of text keeps its letters,** and so does the line above where lines are set close.
+- **A redaction takes the marks below the baseline with their text.**
+- **Text taken from a page goes with all its glyphs,** and the box of a text found by a search has them all, also where the pen went back over some.
+- **Turned text set with a negative size or scale is removed with its element.** It stayed in the page, and no error said so. An erased area hides such text from what is read too.
+- **Annotations drawn into a page stay there when the page is redacted or its text is replaced.**
+- **An incremental save of a file with bytes before its header states its offsets as the file does.** Other readers could not find what was changed.
+- **A damaged Flate stream gives what was read before the damage,** and a stream with a wrong checksum is read to its end.
+- **A file whose cross-reference table is wrong is read by its objects in more cases.** An object that was found in this way is named by a warning.
+- **An element of a page keeps its identifier** when another element is removed.
+- **A soft mask uses the resources of its own group,** and separation plates use the default colour spaces of each form.
+- **`/StmF` or `/StrF` with a value that is no name, and an `/Encrypt` dictionary over 16 MiB, are an error.**
+- **`--5` is one number,** and a ToUnicode range that gives a text of more than 512 bytes is left out.
+
+### Performance
+
+- Reading a layer's list, page labels, destinations, signatures, outlines, form fields and the structure tree takes time in proportion to what the file holds, however often one entry names another.
+- A clip costs what it covers and not what the page does, on a page and on a separation plate.
+- An Office export opens the document once and not once for each page.
+
 ## [0.3.83] - 2027-01-01
 
 > Python edits and forms that took too long, Python methods that never returned, word gaps, pages without text, text outside a text object, bullets and subscripts, letters on a host without fonts, and characters read without `/ToUnicode`

@@ -389,6 +389,21 @@ pub fn unicode_to_winansi(codepoint: u32) -> Option<u8> {
     }
 }
 
+/// What a reader gets for `text` written in a standard font: a character
+/// without a code there is written as a question mark, and a mathematical
+/// letter as the plain one.
+pub(crate) fn as_written_in_winansi(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            let plain = math_alphanumeric_base(ch as u32).unwrap_or(ch as u32);
+            match unicode_to_winansi(plain) {
+                Some(_) => char::from_u32(plain).unwrap_or('?'),
+                None => '?',
+            }
+        })
+        .collect()
+}
+
 /// Check if a character can be encoded in WinAnsi.
 pub fn is_winansi_char(ch: char) -> bool {
     unicode_to_winansi(ch as u32).is_some()

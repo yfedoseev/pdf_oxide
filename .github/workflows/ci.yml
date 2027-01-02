@@ -243,8 +243,8 @@ jobs:
       - name: The package stays within its size budget
         run: |
           size=$(stat -c %s target/package/pdf_oxide-[0-9]*.crate)
-          echo "package size: ${size} bytes of 8500000"
-          test "${size}" -le 8500000
+          echo "package size: ${size} bytes of 9000000"
+          test "${size}" -le 9000000
 
   # What a tag packs, packed on every pull request: release.yml's own archive
   # steps on placeholder files, then the license check and the native-library

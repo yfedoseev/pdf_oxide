@@ -32,12 +32,16 @@
 
 pub(crate) mod annotation_appearance;
 pub(crate) mod blend_nonsep;
+mod clip_stack;
 pub(crate) mod ext_gstate;
 mod ink_limit;
 pub(crate) mod mesh_shading;
+mod page_buffers;
 pub(crate) mod page_renderer;
 mod path_rasterizer;
+mod repeated_images;
 pub(crate) mod resolution;
+pub(crate) mod scope;
 pub(crate) mod separation_renderer;
 /// CMYK + spot-ink compositing sidecar used by the page renderer to
 /// hold the §11.4 transparency-composite state during a page render.
@@ -235,6 +239,12 @@ pub(crate) fn page_base_transform(
 /// likewise unmeasured.
 const MAX_DEVICE_STROKE_REACH: f64 = 5.0e8;
 
+/// The furthest from the origin the outline of a stroke may come, in device pixels. The
+/// outline is what is filled, and the rasterizer counts its rows in quarters of a pixel, in
+/// an `i32`: they have to stay under 2^29. A path may come to [`MAX_DEVICE_COORD`], and what
+/// is left from there is what its stroke may still reach.
+const MAX_DEVICE_OUTLINE: f64 = 5.3e8;
+
 /// Device-space bounds of `path` as `[min_x, min_y, max_x, max_y]`. `None`
 /// when a corner is not finite — geometry we cannot place on the pixmap at
 /// all.
@@ -276,7 +286,30 @@ pub(crate) fn device_bounds_rasterizable(
     path: &tiny_skia::Path,
     transform: tiny_skia::Transform,
 ) -> bool {
-    device_bounds(path, transform).is_some_and(|b| b.iter().all(|c| c.abs() <= MAX_DEVICE_COORD))
+    device_bounds(path, transform)
+        .is_some_and(|bounds| within_device_coords(path, transform, bounds))
+}
+
+/// Whether the device `bounds` of a path are inside [`MAX_DEVICE_COORD`] as the
+/// rasterizer works them out: it maps the points in `f32`, and where the terms
+/// of a coordinate are large and cancel, it gets another point than `bounds`,
+/// which were mapped in `f64`.
+fn within_device_coords(
+    path: &tiny_skia::Path,
+    transform: tiny_skia::Transform,
+    [x0, y0, x1, y1]: [f64; 4],
+) -> bool {
+    /// More than the three roundings of a coordinate come to, of its terms.
+    const ROUNDING: f64 = 1.0 / (1 << 22) as f64;
+    let from = path.bounds();
+    let most = |a: f32, b: f32| f64::from(a.abs().max(b.abs()));
+    let (x, y) = (most(from.left(), from.right()), most(from.top(), from.bottom()));
+    let fits = |low: f64, high: f64, [by_x, by_y, offset]: [f32; 3]| {
+        let terms = f64::from(by_x.abs()) * x + f64::from(by_y.abs()) * y + f64::from(offset.abs());
+        low.abs().max(high.abs()) + terms * ROUNDING <= MAX_DEVICE_COORD
+    };
+    fits(x0, x1, [transform.sx, transform.kx, transform.tx])
+        && fits(y0, y1, [transform.ky, transform.sy, transform.ty])
 }
 
 /// Whether a path's device bounds lie wholly outside a `width` x `height`
@@ -398,7 +431,7 @@ fn rasterizable_on(
     {
         return false;
     }
-    x0.abs().max(x1.abs()) <= MAX_DEVICE_COORD && y0.abs().max(y1.abs()) <= MAX_DEVICE_COORD
+    within_device_coords(path, transform, [x0, y0, x1, y1])
 }
 
 /// Uniform scale factor `transform` applies, for converting a path-space
@@ -457,17 +490,23 @@ fn stroke_reach(stroke: &tiny_skia::Stroke) -> f64 {
 /// bounded by the transform's largest stretch, so a crafted transform that
 /// squeezes one axis a billion times harder than the other cannot carry an
 /// outline past the bound; under such a transform the narrowing also thins
-/// the stroke along the squeezed axis.
+/// the stroke along the squeezed axis. `furthest` is how far from the origin
+/// the path itself comes, in device pixels: its outline is held to
+/// [`MAX_DEVICE_OUTLINE`].
 fn clamp_stroke_reach(
     stroke: &tiny_skia::Stroke,
     transform: tiny_skia::Transform,
+    furthest: f64,
 ) -> Option<tiny_skia::Stroke> {
     let reach = stroke_reach(stroke) * stretch_bound(transform);
-    if !reach.is_finite() || reach <= MAX_DEVICE_STROKE_REACH {
+    // The corner of a square cap is √2 times as far out as its side.
+    let room = (MAX_DEVICE_OUTLINE - furthest.min(MAX_DEVICE_COORD)) / std::f64::consts::SQRT_2;
+    let most = room.min(MAX_DEVICE_STROKE_REACH);
+    if !reach.is_finite() || reach <= most {
         return None;
     }
     let mut clamped = stroke.clone();
-    clamped.width = (f64::from(stroke.width.abs()) * MAX_DEVICE_STROKE_REACH / reach) as f32;
+    clamped.width = (f64::from(stroke.width.abs()) * most / reach) as f32;
     Some(clamped)
 }
 
@@ -614,7 +653,12 @@ pub(crate) fn guarded_stroke_path(
     clip_mask: Option<&tiny_skia::Mask>,
     thin_line_floor: bool,
 ) {
-    let clamped = clamp_stroke_reach(stroke, transform);
+    let furthest = device_bounds(path, transform).map_or(0.0, |bounds| {
+        bounds
+            .iter()
+            .fold(0.0, |far: f64, edge| far.max(edge.abs()))
+    });
+    let clamped = clamp_stroke_reach(stroke, transform, furthest);
     let stroke = clamped.as_ref().unwrap_or(stroke);
 
     // With `thin_line_floor` (RenderOptions::thin_lines_at_least_one_pixel,
@@ -639,7 +683,100 @@ pub(crate) fn guarded_stroke_path(
         log::debug!("skipping unrasterizable stroke: {:?}", path.bounds());
         return;
     }
+    let flattened = without_wild_curves(path, stroke, transform);
+    let path = flattened.as_ref().unwrap_or(path);
     pixmap.stroke_path(path, paint, stroke, transform, clip_mask);
+}
+
+/// How large a stroke may be, in device pixels from the origin of its path, for its
+/// curves to be outlined as curves. The rasterizer halves a curve until the outline is
+/// within a quarter of a pixel; further out an `f32` may not tell points that close
+/// apart, and one curve then becomes an outline of millions of points.
+const MAX_CURVED_STROKE: f64 = 32_768.0;
+/// The most lines that stand for one curve, and for the curves of one path.
+const MAX_LINES_OF_CURVE: f64 = 128.0;
+const MAX_LINES_OF_CURVES: f64 = 262_144.0;
+
+/// `path` with lines in place of its curves, where its stroke is larger than
+/// [`MAX_CURVED_STROKE`]: none where it is not, or has no curve.
+fn without_wild_curves(
+    path: &tiny_skia::Path,
+    stroke: &tiny_skia::Stroke,
+    transform: tiny_skia::Transform,
+) -> Option<tiny_skia::Path> {
+    use tiny_skia::{PathSegment, Point};
+    let scale = largest_stretch(transform);
+    let b = path.bounds();
+    let extent = [b.left(), b.top(), b.right(), b.bottom()]
+        .into_iter()
+        .fold(f64::from(stroke.width.abs()), |m, c| m.max(f64::from(c.abs())));
+    if extent * scale <= MAX_CURVED_STROKE {
+        return None;
+    }
+    let is_curve =
+        |s: &PathSegment| matches!(s, PathSegment::QuadTo(..) | PathSegment::CubicTo(..));
+    let curves = path.segments().filter(is_curve).count();
+    if curves == 0 {
+        return None;
+    }
+    let most = (MAX_LINES_OF_CURVES / curves as f64).clamp(1.0, MAX_LINES_OF_CURVE);
+    let radius = f64::from(stroke.width.abs()) / 2.0 * scale;
+    let point = |p: Point| (f64::from(p.x), f64::from(p.y));
+    let mut out = tiny_skia::PathBuilder::new();
+    let (mut start, mut last) = ((0.0, 0.0), (0.0, 0.0));
+    for segment in path.segments() {
+        let [a, b, end] = match segment {
+            PathSegment::MoveTo(p) => {
+                out.move_to(p.x, p.y);
+                (start, last) = (point(p), point(p));
+                continue;
+            },
+            PathSegment::LineTo(p) => {
+                out.line_to(p.x, p.y);
+                last = point(p);
+                continue;
+            },
+            PathSegment::Close => {
+                out.close();
+                last = start;
+                continue;
+            },
+            PathSegment::QuadTo(c, p) => {
+                let (c, p) = (point(c), point(p));
+                let toward = |from: (f64, f64)| {
+                    (from.0 + (c.0 - from.0) * 2.0 / 3.0, from.1 + (c.1 - from.1) * 2.0 / 3.0)
+                };
+                [toward(last), toward(p), p]
+            },
+            PathSegment::CubicTo(a, b, p) => [point(a), point(b), point(p)],
+        };
+        let bend = |p: (f64, f64), q: (f64, f64), r: (f64, f64)| {
+            (p.0 - 2.0 * q.0 + r.0).hypot(p.1 - 2.0 * q.1 + r.1)
+        };
+        // `n` lines leave the curve by at most a tenth of a pixel where n² is at least
+        // 3/4 of its bend over that; and the edge of the stroke, half its width out,
+        // where the turn between two lines is small enough for it.
+        let bend = bend(last, a, b).max(bend(a, b, end)) * scale;
+        let for_curve = (0.75 * bend / 0.1).sqrt();
+        let for_edge = if bend > 0.1 {
+            std::f64::consts::TAU * (radius / 0.8).sqrt()
+        } else {
+            1.0
+        };
+        let lines = for_curve.max(for_edge).ceil().clamp(1.0, most) as u32;
+        for i in 1..lines {
+            let t = f64::from(i) / f64::from(lines);
+            let u = 1.0 - t;
+            let [p, q, r, s] = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            out.line_to(
+                (p * last.0 + q * a.0 + r * b.0 + s * end.0) as f32,
+                (p * last.1 + q * a.1 + r * b.1 + s * end.1) as f32,
+            );
+        }
+        out.line_to(end.0 as f32, end.1 as f32);
+        last = end;
+    }
+    out.finish()
 }
 
 /// Mask sibling of [`guarded_fill_path`]. A skipped path leaves the mask
@@ -670,12 +807,13 @@ pub(crate) fn pdf_blend_mode_is_nonseparable(
     blend_nonsep::NonSeparableBlend::from_name(mode)
 }
 
-/// Run `paint` into a fresh scratch pixmap (same dimensions as `dest`)
+/// Run `paint` into a transparent scratch pixmap (same dimensions as `dest`)
 /// with Normal blending, then per-pixel compose the scratch onto `dest`
 /// using the given non-separable mode per ISO 32000-1:2008 §11.3.5.
 ///
 /// `paint` is a closure that paints into the supplied scratch pixmap
-/// using the rasteriser's normal code path; the closure must NOT set
+/// using the rasteriser's normal code path, and returns the rows it can have
+/// marked: only those are composed. The closure must NOT set
 /// the non-separable blend mode on its paint object (the dispatcher
 /// substitutes Normal so the scratch captures only the source
 /// contribution).
@@ -684,22 +822,25 @@ pub(crate) fn paint_with_nonsep_blend<F>(
     mode: blend_nonsep::NonSeparableBlend,
     paint: F,
 ) where
-    F: FnOnce(&mut tiny_skia::Pixmap),
+    F: FnOnce(&mut tiny_skia::Pixmap) -> page_buffers::DeviceRows,
 {
-    let w = dest.width();
-    let h = dest.height();
-    let mut scratch = match tiny_skia::Pixmap::new(w, h) {
-        Some(p) => p,
-        None => {
-            // Allocation failed — fall back to direct paint (degraded
-            // mode is SourceOver, which is what the legacy dispatch
-            // does for non-separable modes). Better than panic.
-            paint(dest);
-            return;
-        },
+    let Some(mut scratch) = page_buffers::clear_pixmap(dest.width(), dest.height()) else {
+        // Allocation failed — fall back to direct paint (degraded
+        // mode is SourceOver, which is what the legacy dispatch
+        // does for non-separable modes). Better than panic.
+        paint(dest);
+        return;
     };
-    paint(&mut scratch);
-    blend_nonsep::compose_in_place(dest.data_mut(), scratch.data(), mode);
+    let marked = paint(&mut scratch);
+    let rows = page_buffers::rows_on_page(marked, dest.height());
+    let row_bytes = dest.width() as usize * 4;
+    let bytes = rows.start * row_bytes..rows.end * row_bytes;
+    blend_nonsep::compose_in_place(
+        &mut dest.data_mut()[bytes.clone()],
+        &scratch.data()[bytes],
+        mode,
+    );
+    page_buffers::give_back_pixmap(scratch, marked);
 }
 
 /// Render a PDF page to an image.

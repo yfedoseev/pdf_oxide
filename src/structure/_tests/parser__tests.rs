@@ -714,7 +714,7 @@ fn test_out_of_range_mcid_is_dropped_not_wrapped() {
     ] {
         let mut parent = StructElem::new(StructType::P);
         let mut count = 0usize;
-        let mut visited = HashSet::new();
+        let mut visited = Visited::default();
         let mut owners = HashMap::new();
         parse_k_children(
             &doc,
@@ -750,7 +750,7 @@ fn test_in_range_mcid_is_still_accepted() {
     for value in [0_i64, 1, 2_147_483_647] {
         let mut parent = StructElem::new(StructType::P);
         let mut count = 0usize;
-        let mut visited = HashSet::new();
+        let mut visited = Visited::default();
         let mut owners = HashMap::new();
         parse_k_children(
             &doc,
@@ -793,30 +793,30 @@ fn test_struct_type_mapping() {
 }
 
 #[test]
-fn test_decode_pdf_text_string_utf8() {
+fn test_decode_text_string_utf8() {
     let text = b"Hello World";
-    assert_eq!(decode_pdf_text_string(text), "Hello World");
+    assert_eq!(decode_text_string(text), "Hello World");
 }
 
 #[test]
-fn test_decode_pdf_text_string_utf16be() {
+fn test_decode_text_string_utf16be() {
     // UTF-16BE BOM + "AB"
     let bytes = vec![0xFE, 0xFF, 0x00, 0x41, 0x00, 0x42];
-    assert_eq!(decode_pdf_text_string(&bytes), "AB");
+    assert_eq!(decode_text_string(&bytes), "AB");
 }
 
 #[test]
-fn test_decode_pdf_text_string_utf16le() {
+fn test_decode_text_string_utf16le() {
     // UTF-16LE BOM + "AB"
     let bytes = vec![0xFF, 0xFE, 0x41, 0x00, 0x42, 0x00];
-    assert_eq!(decode_pdf_text_string(&bytes), "AB");
+    assert_eq!(decode_text_string(&bytes), "AB");
 }
 
 #[test]
-fn test_decode_pdf_text_string_pdfdoc_encoding() {
+fn test_decode_text_string_pdfdoc_encoding() {
     // ASCII subset works as PDFDocEncoding
     let bytes = vec![0x48, 0x65, 0x6C, 0x6C, 0x6F]; // "Hello"
-    let result = decode_pdf_text_string(&bytes);
+    let result = decode_text_string(&bytes);
     assert_eq!(result, "Hello");
 }
 
@@ -999,4 +999,351 @@ fn build_test_pdf() -> Vec<u8> {
             .as_bytes(),
     );
     pdf
+}
+
+/// A document of one page with the structure elements `elements`, objects 7
+/// and on, the first of them the root's `/K`.
+fn tree_of(elements: &[String]) -> PdfDocument {
+    let content = "/P << /MCID 0 >> BDC EMC";
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 6 0 R >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R >>".into(),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        "null".into(),
+        "<< /Type /StructTreeRoot /K 7 0 R >>".into(),
+    ];
+    objects.extend_from_slice(elements);
+    PdfDocument::from_bytes(pdf_of(&objects)).unwrap()
+}
+
+fn elements_in(children: &[StructChild]) -> usize {
+    children
+        .iter()
+        .map(|child| match child {
+            StructChild::StructElem(elem) => 1 + elements_in(&elem.children),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// §14.7.2: the elements form a tree, so an array of them is read for one
+/// parent. Two in each array that name the next array doubled the elements
+/// with every array.
+#[test]
+fn test_an_array_of_elements_several_name_is_read_once() {
+    const ARRAYS: usize = 18;
+    let mut elements = vec!["<< /S /Document /Pg 3 0 R /K 8 0 R >>".to_string()];
+    for next in 9..9 + ARRAYS {
+        elements.push(format!("[<< /S /Div /K {next} 0 R >> << /S /Div /K {next} 0 R >>]"));
+    }
+    elements.push("[<< /S /P >>]".into());
+    let tree = parse_structure_tree(&tree_of(&elements)).unwrap().unwrap();
+    assert_eq!(elements_in(&tree.root_elements[0].children), 2 * ARRAYS + 1);
+}
+
+/// An array of marked-content identifiers means each element's own page, so
+/// two elements may name one.
+#[test]
+fn test_an_array_of_identifiers_is_read_for_each_element() {
+    let elements = [
+        "<< /S /Document /K [8 0 R 9 0 R] >>".to_string(),
+        "<< /S /P /Pg 3 0 R /K 10 0 R >>".into(),
+        "<< /S /Span /Pg 3 0 R /K 10 0 R >>".into(),
+        "[0 1]".into(),
+    ];
+    let tree = parse_structure_tree(&tree_of(&elements)).unwrap().unwrap();
+    assert_eq!(marked_content_in_tree_order(&tree), [(0, 0), (1, 0), (0, 0), (1, 0)]);
+}
+
+/// Annex C, Table C.1: a name has at most 127 bytes. Each element, and each
+/// item of its content, keeps its type's.
+#[test]
+fn test_a_type_name_past_the_limit_is_cut() {
+    for (name, kept) in [
+        ("N".repeat(127), "N".repeat(127)),
+        ("N".repeat(5_000), "N".repeat(127)),
+        // A character that the limit would split is left out whole.
+        (format!("{}é", "N".repeat(126)), "N".repeat(126)),
+    ] {
+        let elements = [format!("<< /S /{name} /Pg 3 0 R /K 0 >>")];
+        let tree = parse_structure_tree(&tree_of(&elements)).unwrap().unwrap();
+        assert_eq!(tree.root_elements[0].struct_type, StructType::Custom(kept));
+    }
+}
+
+/// §14.9.4: text given by reference reads as text written in the element, for
+/// each element that names it.
+#[test]
+fn test_a_text_several_elements_name_is_read_for_each() {
+    let elements = [
+        "<< /S /Document /K [8 0 R 9 0 R 10 0 R] >>".to_string(),
+        "<< /S /P /ActualText 11 0 R /Alt 12 0 R >>".into(),
+        "<< /S /P /ActualText 11 0 R /E 11 0 R >>".into(),
+        "<< /S /P /ActualText 13 0 R >>".into(),
+        "(shared)".into(),
+        "[(de) (eins) (en) (one)]".into(),
+        "()".into(),
+    ];
+    let tree = parse_structure_tree(&tree_of(&elements)).unwrap().unwrap();
+    let texts: Vec<_> = tree.root_elements[0]
+        .children
+        .iter()
+        .filter_map(|child| match child {
+            StructChild::StructElem(e) => {
+                Some((e.actual_text.as_deref(), e.alt_text.as_deref(), e.expansion.as_deref()))
+            },
+            _ => None,
+        })
+        .collect();
+    let shared = Some("shared");
+    assert_eq!(
+        texts,
+        [
+            (shared, Some("eins"), None),
+            (shared, None, shared),
+            (None, None, None)
+        ]
+    );
+}
+
+/// A content item means its own element's page, so two elements may name one,
+/// bare, in a reference without `/Pg`, or among elements that are read once.
+#[test]
+fn test_content_items_several_elements_name_are_read_for_each() {
+    let of_both = [(0, 0), (0, 0)];
+    for (kids, expected, elements) in [
+        ("0", &of_both[..], 0),
+        ("<< /Type /MCR /MCID 0 >>", &of_both[..], 0),
+        ("[0 << /Type /MCR /MCID 1 >>]", &[(0, 0), (1, 0), (0, 0), (1, 0)][..], 0),
+        ("[0 << /S /Span /K 1 >>]", &[(0, 0), (1, 0), (0, 0)][..], 1),
+        ("<< /S /Span /K 1 >>", &[(1, 0)][..], 1),
+    ] {
+        let tree = parse_structure_tree(&tree_of(&[
+            "<< /S /Document /K [8 0 R 9 0 R] >>".to_string(),
+            "<< /S /P /Pg 3 0 R /K 10 0 R >>".into(),
+            "<< /S /P /Pg 3 0 R /K 10 0 R >>".into(),
+            kids.into(),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(marked_content_in_tree_order(&tree), expected, "{kids}");
+        assert_eq!(elements_in(&tree.root_elements[0].children), 2 + elements, "{kids}");
+    }
+}
+
+/// §14.7.3: a custom type is followed through the role map to a standard one.
+/// A longer chain than any file has reason for is left where it is: each
+/// element would walk it.
+#[test]
+fn test_a_role_map_chain_is_followed_for_a_bounded_number_of_hops() {
+    let chain = |hops: usize| {
+        let mut map: String = (1..hops).map(|n| format!("/R{} /R{n} ", n - 1)).collect();
+        map.push_str(&format!("/R{} /H1", hops - 1));
+        let root = HashMap::from([(
+            "RoleMap".to_string(),
+            crate::parser::parse_object(format!("<< {map} >>").as_bytes())
+                .unwrap()
+                .1,
+        )]);
+        let doc = tree_of(&["<< /S /R0 >>".to_string()]);
+        let roles = role_map_of(&doc, &root).unwrap();
+        let element = parse_struct_elem(
+            &doc,
+            &Object::Reference(ObjectRef::new(7, 0)),
+            &roles,
+            &ClassMap::of(&doc, &root),
+            &HashMap::new(),
+            ParseBudget::unbounded(),
+            &mut 0,
+            &mut Visited::default(),
+            &mut HashMap::new(),
+            &Inherited::default(),
+            0,
+        );
+        element.unwrap().unwrap().struct_type
+    };
+    assert_eq!(chain(ROLE_MAP_HOPS), StructType::H1);
+    assert_eq!(chain(ROLE_MAP_HOPS + 1), StructType::Custom("R16".into()));
+}
+
+/// What the elements keep of the values they name is bounded as a whole,
+/// whichever entry names them and however.
+#[test]
+fn test_what_all_elements_hold_is_bounded() {
+    const LENGTH: usize = MAX_STRUCT_TREE_BYTES / 8;
+    const REPEATED_ELEMENTS: usize = 40;
+    let text = "x".repeat(LENGTH);
+    type Holds = fn(&StructElem) -> bool;
+    let cases: [(&str, Holds); 6] = [
+        ("/ActualText 8 0 R", |e| e.actual_text.is_some()),
+        ("/Alt [(en) 8 0 R]", |e| e.alt_text.is_some()),
+        ("/Lang 8 0 R", |e| e.lang.is_some()),
+        ("/ID 8 0 R", |e| e.id.is_some()),
+        ("/A 9 0 R", |e| !e.attributes.is_empty()),
+        ("/C /Class", |e| !e.attributes.is_empty()),
+    ];
+    for (entry, holds) in cases {
+        let mut kids = format!("<< /S /P {entry} >>").repeat(REPEATED_ELEMENTS);
+        kids.push_str("<< /S /P /ActualText (its own) /A << /O /Layout /Width 9 >> >>");
+        let doc = tree_of(&[
+            format!("<< /S /Document /K [{kids}] >>"),
+            format!("({text})"),
+            format!("<< /O /Layout /Note ({text}) >>"),
+        ]);
+        let root = HashMap::from([(
+            "ClassMap".to_string(),
+            Object::Dictionary(HashMap::from([(
+                "Class".to_string(),
+                Object::Reference(ObjectRef::new(9, 0)),
+            )])),
+        )]);
+        let mut visited = Visited::default();
+        let element = parse_struct_elem(
+            &doc,
+            &Object::Reference(ObjectRef::new(7, 0)),
+            &HashMap::new(),
+            &ClassMap::of(&doc, &root),
+            &HashMap::new(),
+            ParseBudget::unbounded(),
+            &mut 0,
+            &mut visited,
+            &mut HashMap::new(),
+            &Inherited::default(),
+            0,
+        );
+        let children = element.unwrap().unwrap().children;
+        let (own, sharing) = children.split_last().unwrap();
+        let holding = sharing
+            .iter()
+            .filter(|child| matches!(child, StructChild::StructElem(e) if holds(e)))
+            .count();
+        // The first to name an object reads it for nothing; a class is named
+        // by elements alone.
+        let most = MAX_STRUCT_TREE_BYTES / LENGTH;
+        assert_eq!(holding, if entry == "/C /Class" { most } else { most + 1 }, "{entry}");
+        // What an element has of its own is read past the limit too.
+        let StructChild::StructElem(own) = own else {
+            panic!("{own:?}");
+        };
+        assert_eq!(own.actual_text.as_deref(), Some("its own"), "{entry}");
+        let width = HashMap::from([("Width".to_string(), Object::Integer(9))]);
+        assert_eq!(own.attributes, width, "{entry}");
+        visited.report(&doc);
+        let said: Vec<String> = doc
+            .structured_warnings()
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect();
+        let expected = "the structure elements share more than 1048576 bytes of texts, \
+                        attributes and content items; those past them are not read";
+        assert_eq!(said, [expected], "{entry}");
+    }
+}
+
+/// A long table whose cells each have a dozen attributes, their own, those of
+/// a class, or those of an object they share, is read whole.
+#[test]
+fn test_the_attributes_of_a_long_table_are_all_read() {
+    const CELLS: usize = 4_000;
+    let attributes = "<< /O /Layout /Placement /Block /BBox [0 0 1 1] /Width 1 /Height 1 \
+                      /SpaceBefore 1 /SpaceAfter 1 /StartIndent 1 /EndIndent 1 /TextAlign /End >>";
+    for entry in [
+        format!("/A {attributes}"),
+        "/A 8 0 R".into(),
+        "/C /Cell".into(),
+    ] {
+        let cells = format!("<< /S /TD {entry} /ActualText (x) >>").repeat(CELLS);
+        let doc = tree_of(&[
+            format!("<< /S /Table /K [{cells}] >>"),
+            attributes.to_string(),
+        ]);
+        let class = HashMap::from([("Cell".to_string(), Object::Reference(ObjectRef::new(8, 0)))]);
+        let root = HashMap::from([("ClassMap".to_string(), Object::Dictionary(class))]);
+        let mut visited = Visited::default();
+        let table = parse_struct_elem(
+            &doc,
+            &Object::Reference(ObjectRef::new(7, 0)),
+            &HashMap::new(),
+            &ClassMap::of(&doc, &root),
+            &HashMap::new(),
+            ParseBudget::unbounded(),
+            &mut 0,
+            &mut visited,
+            &mut HashMap::new(),
+            &Inherited::default(),
+            0,
+        );
+        let cells = table.unwrap().unwrap().children;
+        let whole = cells.iter().filter(|child| {
+            matches!(child, StructChild::StructElem(e)
+                if e.attributes.len() == 9 && e.actual_text.as_deref() == Some("x"))
+        });
+        assert_eq!(whole.count(), CELLS, "{entry}");
+        assert!(!visited.allowance.is_spent(), "{entry}");
+    }
+}
+
+/// A name past the limit of Annex C is cut wherever it is read, so that a
+/// custom type of such a name is still followed.
+#[test]
+fn test_a_long_custom_type_is_followed_through_the_role_map() {
+    let long = "x".repeat(200);
+    let map = format!("<< /RoleMap << /A /{long} /{long} /H1 >> >>");
+    let root = crate::parser::parse_object(map.as_bytes()).unwrap().1;
+    let doc = tree_of(&[String::from("<< /S /A >>"), format!("<< /S /{long} >>")]);
+    let root = root.as_dict().unwrap();
+    for (id, role) in [(7, "A"), (8, &long[..127])] {
+        let element = parse_struct_elem(
+            &doc,
+            &Object::Reference(ObjectRef::new(id, 0)),
+            &role_map_of(&doc, root).unwrap(),
+            &ClassMap::of(&doc, root),
+            &HashMap::new(),
+            ParseBudget::unbounded(),
+            &mut 0,
+            &mut Visited::default(),
+            &mut HashMap::new(),
+            &Inherited::default(),
+            0,
+        );
+        let element = element.unwrap().unwrap();
+        assert_eq!(element.struct_type, StructType::H1);
+        assert_eq!(element.source_role.as_deref(), Some(role));
+    }
+}
+
+#[test]
+fn test_what_elements_add_to_the_allowance_ends() {
+    let mut visited = Visited::default();
+    for _ in 0..2 * MAX_BYTES_OF_ELEMENTS / SHARED_BYTES_PER_ELEMENT {
+        visited.add_element();
+    }
+    let most = MAX_STRUCT_TREE_BYTES + MAX_BYTES_OF_ELEMENTS;
+    assert!(visited.allowance.take(most));
+    assert!(!visited.allowance.take(1));
+}
+
+/// A large object that many elements name is measured while there is an
+/// allowance to take it from, not once for each of them.
+#[test]
+fn test_what_elements_share_is_not_measured_once_the_allowance_is_spent() {
+    const SHARING_ELEMENTS: usize = 3_000;
+    const VALUES: usize = 100_000;
+    let doc = tree_of(&[
+        format!(
+            "<< /S /Document /K [{}] >>",
+            "<< /S /P /ActualText 8 0 R >> ".repeat(SHARING_ELEMENTS)
+        ),
+        format!("[{}]", "0 ".repeat(VALUES)),
+    ]);
+    crate::work::reset();
+    let tree = parse_structure_tree(&doc).unwrap().unwrap();
+    let document = &tree.root_elements[0];
+    assert_eq!(elements_in(&document.children), SHARING_ELEMENTS);
+    let allowance = MAX_STRUCT_TREE_BYTES + (SHARING_ELEMENTS + 1) * SHARED_BYTES_PER_ELEMENT;
+    let most = allowance / std::mem::size_of::<Object>() + 2 * VALUES;
+    let measured = crate::work::count(crate::work::Work::ValuesMeasured);
+    assert!(measured <= most, "{measured} of {most}");
 }

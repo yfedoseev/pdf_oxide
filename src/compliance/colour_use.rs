@@ -18,7 +18,7 @@ use crate::document::PdfDocument;
 use crate::object::Object;
 
 use super::content_use::ContentStep;
-use super::resources::{resolve_dict, ResourceWalk};
+use super::resources::{resolve_dict, ListsSeen, ResourceWalk};
 
 /// The family of a colour space, as far as colour restrictions care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,7 @@ pub(crate) struct ColourUse {
 pub(crate) fn colour_uses(doc: &PdfDocument, walk: &ResourceWalk) -> (Vec<ColourUse>, Vec<String>) {
     let mut unreadable: Vec<String> = walk.unreadable().map(str::to_string).collect();
     let mut uses = Vec::new();
+    let mut lists = ListsSeen::default();
     for scope in &walk.scopes {
         let resources = &scope.resources;
         let mut add = |how: Cow<'static, str>, family: Family| {
@@ -76,6 +77,9 @@ pub(crate) fn colour_uses(doc: &PdfDocument, walk: &ResourceWalk) -> (Vec<Colour
         // Shadings and shading patterns a scope holds, used or not: a shading
         // is painted by `sh` or through a pattern set by `scn`.
         for category in ["Shading", "Pattern"] {
+            if !lists.is_new_with(resources, category, "ColorSpace") {
+                continue;
+            }
             let Some(map) = resources.get(category).and_then(|c| resolve_dict(doc, c)) else {
                 continue;
             };
@@ -169,14 +173,10 @@ fn family_depth(
     if depth > 8 {
         return Family::Other;
     }
-    let cs = match cs {
-        Object::Reference(r) => match doc.load_object(*r) {
-            Ok(o) => o,
-            Err(_) => return Family::Other,
-        },
-        other => other.clone(),
+    let Ok(cs) = doc.resolve_shared(cs) else {
+        return Family::Other;
     };
-    match &cs {
+    match &*cs {
         Object::Name(n) => match n.as_str() {
             "DeviceGray" | "G" => Family::DeviceGray,
             "DeviceRGB" | "RGB" => Family::DeviceRgb,

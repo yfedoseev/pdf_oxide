@@ -19,6 +19,7 @@
 //! `[Content_Types].xml`, `_rels/.rels`, `word/document.xml`, and
 //! `word/_rels/document.xml.rels`.
 
+use super::office_export::{drop_turned_spans, is_xml_char, xml_text, Picture, Pictures};
 use crate::error::{Error, Result};
 use crate::layout::text_block::TextSpan;
 use office_oxide::core::opc::{OpcWriter, PartName};
@@ -37,7 +38,27 @@ const EMU_PER_PT: f64 = 12_700.0;
 /// and emits each as a positioned `w:framePr` paragraph in `word/document.xml`.
 /// The DOCX page size is set to match the source PDF so frame coordinates
 /// (in twips, 1/20 pt) map 1:1.
+///
+/// Each span, path and picture is an object of about a kilobyte of XML: a document of
+/// more than `MAX_PLACED_OBJECTS` is refused.
 pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8>> {
+    docx_bytes_of_at_most(doc, MAX_PLACED_OBJECTS)?.ok_or_else(|| {
+        Error::InvalidOperation(format!(
+            "the document has more than {MAX_PLACED_OBJECTS} lines of text, paths and pictures \
+             to place; export it without its layout"
+        ))
+    })
+}
+
+/// The most objects that are placed when the layout is asked for.
+const MAX_PLACED_OBJECTS: usize = 500_000;
+
+/// [`to_docx_bytes_layout`]; `None` for a document with more than `most` objects to place.
+pub(crate) fn docx_bytes_of_at_most(
+    doc: &crate::document::PdfDocument,
+    most: usize,
+) -> Result<Option<Vec<u8>>> {
+    let placed = crate::limits::Allowance::of(most);
     let n_pages = doc.page_count()?;
     if n_pages == 0 {
         return Err(Error::InvalidOperation("PDF has zero pages".into()));
@@ -48,7 +69,8 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
     // the actual font face that ships in the source PDF (e.g.
     // "TeXGyreTermesX-Regular"). `extract_spans` returns the resource id;
     // `page_font_face_lookups` resolves those to BaseFont names.
-    let lookups = doc.page_font_face_lookups().unwrap_or_default();
+    let lookups = doc.font_faces_of_pages().unwrap_or_default();
+    let pictures = Pictures::of(doc);
 
     // Initialize OPC writer up-front so we can reserve image rIds in order
     // and use them in the body XML below.
@@ -74,22 +96,7 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // arxiv watermark renders as a horizontal text frame in the
         // wrong place.
         if let Ok(chars) = doc.extract_visible_chars(i) {
-            let chars_horizontal_dominant = if chars.is_empty() {
-                true
-            } else {
-                let horiz = chars
-                    .iter()
-                    .filter(|c| c.rotation_degrees.abs() < 5.0)
-                    .count();
-                horiz * 4 >= chars.len() * 3
-            };
-            spans.retain(|s| {
-                !crate::converters::pdf_to_ir::span_overlaps_rotated_chars(
-                    s,
-                    &chars,
-                    chars_horizontal_dominant,
-                )
-            });
+            drop_turned_spans(&mut spans, &chars);
         }
         // Detect music-notation regions (hymnals, sheet music). When
         // present, drop spans whose centre falls inside a music
@@ -100,9 +107,10 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         let music_regions = crate::converters::music_region_finder::find_music_regions(doc, i);
         if !music_regions.is_empty() {
             spans.retain(|s| {
-                !music_regions
-                    .iter()
-                    .any(|r| r.contains_point(&s.bbox.center()))
+                !crate::converters::music_region_finder::in_music_region(
+                    &music_regions,
+                    &s.bbox.center(),
+                )
             });
         }
         crate::converters::merge_hyphenated_spans(&mut spans);
@@ -118,16 +126,8 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // `word/media/imageN.png` and register an IMAGE relationship.
         // The returned rId is what the body XML's `r:embed="…"` references.
         let mut page_images: Vec<PageImage> = Vec::new();
-        if let Ok(imgs) = doc.extract_images(i) {
-            for img in imgs {
-                let bbox = match img.bbox() {
-                    Some(b) => *b,
-                    None => continue,
-                };
-                let png = match img.to_png_bytes() {
-                    Ok(b) if !b.is_empty() => b,
-                    _ => continue,
-                };
+        {
+            for Picture { bbox, png, .. } in pictures.images_on(i) {
                 media_idx += 1;
                 let target = format!("/word/media/image{}.png", media_idx);
                 let part = PartName::new(&target)
@@ -155,9 +155,7 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
                 .iter()
                 .map(|pi| (pi.bbox.x, pi.bbox.y, pi.bbox.width, pi.bbox.height))
                 .collect();
-            let regions = crate::converters::form_xobject_finder::rasterize_form_and_inline_regions(
-                doc, i, h_pt, &existing,
-            );
+            let regions = pictures.regions_on(i, h_pt, &existing);
             for ((x_pdf, y_pdf, w, h), png) in regions {
                 media_idx += 1;
                 let target = format!("/word/media/image{}.png", media_idx);
@@ -244,9 +242,10 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
                         (bbox.x + bbox.width * 0.5, bbox.y + bbox.height * 0.5)
                     },
                 };
-                !music_regions
-                    .iter()
-                    .any(|r| r.contains_point(&crate::geometry::Point::new(cx, cy)))
+                !crate::converters::music_region_finder::in_music_region(
+                    &music_regions,
+                    &crate::geometry::Point::new(cx, cy),
+                )
             });
         }
 
@@ -260,6 +259,9 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
             let regions =
                 crate::converters::music_region_finder::rasterize_music_regions(doc, i, h_pt);
             for ((x_pdf, y_pdf, w, h), png) in regions {
+                if !pictures.has_room_for(&png, i) {
+                    break;
+                }
                 media_idx += 1;
                 let target = format!("/word/media/image{}.png", media_idx);
                 let part = PartName::new(&target)
@@ -278,6 +280,9 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
             }
         }
 
+        if !placed.take(spans.len() + page_images.len() + shapes.len()) {
+            return Ok(None);
+        }
         pages.push(PageSpans {
             w_pt,
             h_pt,
@@ -349,7 +354,7 @@ pub fn to_docx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
     let result = opc
         .finish()
         .map_err(|e| Error::InvalidOperation(format!("opc finish: {e}")))?;
-    Ok(result.into_inner())
+    Ok(Some(result.into_inner()))
 }
 
 /// Minimal `word/styles.xml` shipped by the layout writer. Defines
@@ -404,7 +409,8 @@ fn layout_font_table_xml(entries: &[(String, String)]) -> String {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
+    xml_text(s)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -661,7 +667,7 @@ struct PageSpans {
     spans: Vec<TextSpan>,
     /// PDF font-resource-name → real face name (subset prefix stripped).
     /// e.g. `"F75"` → `"TeXGyreTermesX-Regular"`.
-    font_lookup: HashMap<String, String>,
+    font_lookup: std::sync::Arc<HashMap<String, String>>,
     images: Vec<PageImage>,
     shapes: Vec<SimpleShape>,
 }
@@ -887,8 +893,7 @@ fn escape_xml(s: &str) -> String {
             '&' => out.push_str("&amp;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Strip control chars (XML 1.0 forbids most of them).
-            c if (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r' => {},
+            c if !is_xml_char(c) => {},
             c => out.push(c),
         }
     }

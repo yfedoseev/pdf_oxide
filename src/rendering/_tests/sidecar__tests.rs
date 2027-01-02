@@ -338,7 +338,6 @@ fn extract_paint_spot_inks_pattern_with_separation_underlying() {
 /// arms.
 #[test]
 fn process_names_if_valid_prefix_returns_set_for_valid_prefix() {
-    let deref = |o: &Object| -> Object { o.clone() };
     let names = vec![
         Object::Name("Cyan".to_string()),
         Object::Name("Magenta".to_string()),
@@ -377,7 +376,11 @@ fn process_names_if_valid_prefix_returns_set_for_valid_prefix() {
         Object::Null,
         attrs,
     ];
-    let result = process_names_if_valid_prefix(&cs_arr, &names, &deref);
+    let result = process_names_if_valid_prefix(
+        &cs_arr,
+        &names,
+        &crate::rendering::resolution::test_support::fixture_doc(),
+    );
     let expected: std::collections::HashSet<String> = ["Cyan", "Magenta", "Yellow", "Black"]
         .into_iter()
         .map(str::to_string)
@@ -387,7 +390,6 @@ fn process_names_if_valid_prefix_returns_set_for_valid_prefix() {
 
 #[test]
 fn process_names_if_valid_prefix_returns_empty_for_invalid_prefix() {
-    let deref = |o: &Object| -> Object { o.clone() };
     let names = vec![
         Object::Name("Cyan".to_string()),
         Object::Name("Magenta".to_string()),
@@ -425,7 +427,11 @@ fn process_names_if_valid_prefix_returns_empty_for_invalid_prefix() {
         Object::Null,
         attrs,
     ];
-    let result = process_names_if_valid_prefix(&cs_arr, &names, &deref);
+    let result = process_names_if_valid_prefix(
+        &cs_arr,
+        &names,
+        &crate::rendering::resolution::test_support::fixture_doc(),
+    );
     assert!(
         result.is_empty(),
         "ISO 32000-1 §8.6.6.5 violation (one name not in /Names) \
@@ -635,5 +641,19 @@ fn detection_no_trigger_returns_false() {
     assert!(
         !page_declares_transparency(&doc, &resources),
         "no ExtGState or XObject → no transparency-only trigger."
+    );
+}
+
+/// A spot colour is found by its name, the first of two with one name, without a walk
+/// over the others.
+#[test]
+fn test_a_spot_colour_is_found_by_its_name() {
+    let mut names: Vec<String> = (0..5_000).map(|n| format!("Ink{n}")).collect();
+    names.push("Ink7".to_string());
+    let sidecar = CmykSidecar::new(1, 1, names);
+    let last = sidecar.spot_index("Ink4999");
+    assert_eq!(
+        [last, sidecar.spot_index("Ink7"), sidecar.spot_index("None")],
+        [Some(4_999), Some(7), None]
     );
 }

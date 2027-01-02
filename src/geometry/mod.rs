@@ -250,6 +250,12 @@ impl Rect {
         }
     }
 
+    /// The same area from its lesser to its greater edges. The box of a run set with a
+    /// negative size or scale goes back from its start: its width or height is negative.
+    pub(crate) fn in_order(&self) -> Self {
+        Self::new(self.x, self.y, self.width, self.height)
+    }
+
     /// Check if this rectangle intersects with another.
     ///
     /// # Examples
@@ -382,6 +388,109 @@ impl Rect {
     /// ```
     pub fn area(&self) -> f32 {
         self.width * self.height
+    }
+}
+
+/// An index over a fixed list of rectangles for the question "does at least one
+/// of them intersect this rectangle?", answered without visiting all of them.
+///
+/// [`RectTree::intersects`] gives the same result as
+/// `rects.iter().any(|r| r.intersects(other))`. The only rectangles it does not
+/// test are groups whose outermost edges already exclude an intersection.
+///
+/// The list is split in two at the median of one edge, and the edge changes
+/// from level to level: left, top, right, bottom (a k-d tree over the four
+/// edges). A query looks at O(log n) groups when the boxes are spread over a
+/// page and at O(n^3/4) for any arrangement a document can choose, so checking
+/// m rectangles against n no longer costs m * n.
+pub(crate) struct RectTree {
+    /// The rectangles, permuted so that each node covers a contiguous range.
+    rects: Vec<Rect>,
+    /// For each node, `[min left, min top, max right, max bottom]` over its
+    /// range. Node 0 covers the whole list; node `i` has the children
+    /// `2 * i + 1` and `2 * i + 2`.
+    bounds: Vec<[f32; 4]>,
+}
+
+impl RectTree {
+    /// A range of at most this many rectangles is scanned and not split again.
+    const LEAF: usize = 8;
+
+    /// Build the tree over `rects`.
+    pub(crate) fn new(rects: Vec<Rect>) -> Self {
+        let len = rects.len();
+        let mut tree = Self {
+            rects,
+            bounds: Vec::new(),
+        };
+        if len > 0 {
+            tree.build(0, 0, len, 0);
+        }
+        tree
+    }
+
+    fn edges(rect: &Rect) -> [f32; 4] {
+        [rect.left(), rect.top(), rect.right(), rect.bottom()]
+    }
+
+    fn build(&mut self, node: usize, lo: usize, hi: usize, depth: usize) {
+        // A NaN edge is ignored by `f32::min`/`max`. That is safe: a rectangle
+        // with a NaN edge never intersects anything, so the bounds need not
+        // account for it.
+        let (mut left, mut top) = (f32::INFINITY, f32::INFINITY);
+        let (mut right, mut bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for rect in &self.rects[lo..hi] {
+            left = left.min(rect.left());
+            top = top.min(rect.top());
+            right = right.max(rect.right());
+            bottom = bottom.max(rect.bottom());
+        }
+        if self.bounds.len() <= node {
+            self.bounds.resize(node + 1, [0.0; 4]);
+        }
+        self.bounds[node] = [left, top, right, bottom];
+
+        if hi - lo > Self::LEAF {
+            let mid = lo + (hi - lo) / 2;
+            self.rects[lo..hi].select_nth_unstable_by(mid - lo, |p, q| {
+                // Compare on the edge of this level first. Ties go on to the
+                // following edges, so that rectangles sharing an edge (a column
+                // of lines) are still separated in a useful way.
+                let (p, q) = (Self::edges(p), Self::edges(q));
+                let by = |k: usize| p[(depth + k) % 4].total_cmp(&q[(depth + k) % 4]);
+                by(0)
+                    .then_with(|| by(1))
+                    .then_with(|| by(2))
+                    .then_with(|| by(3))
+            });
+            self.build(2 * node + 1, lo, mid, depth + 1);
+            self.build(2 * node + 2, mid, hi, depth + 1);
+        }
+    }
+
+    /// Whether `other` intersects at least one rectangle of the set, in the
+    /// sense of [`Rect::intersects`].
+    pub(crate) fn intersects(&self, other: &Rect) -> bool {
+        !self.rects.is_empty() && self.hit(0, 0, self.rects.len(), other)
+    }
+
+    fn hit(&self, node: usize, lo: usize, hi: usize, other: &Rect) -> bool {
+        // These are the four tests of `Rect::intersects`, applied to the
+        // outermost edges of the range. When one fails for those, it fails for
+        // each rectangle in the range, and the range can be skipped.
+        let [left, top, right, bottom] = self.bounds[node];
+        let possible = left < other.right()
+            && right > other.left()
+            && top < other.bottom()
+            && bottom > other.top();
+        if !possible {
+            return false;
+        }
+        if hi - lo <= Self::LEAF {
+            return self.rects[lo..hi].iter().any(|r| r.intersects(other));
+        }
+        let mid = lo + (hi - lo) / 2;
+        self.hit(2 * node + 1, lo, mid, other) || self.hit(2 * node + 2, mid, hi, other)
     }
 }
 

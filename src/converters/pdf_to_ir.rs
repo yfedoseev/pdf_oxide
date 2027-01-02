@@ -16,8 +16,9 @@
 //!       →  `pdf_to_ir(doc, format, opts)`  →  `office_oxide::DocumentIR`
 //!       →  `office_oxide::create::ir_to_<format>(&ir)`  →  format bytes
 
+use super::office_export::{drop_turned_spans, report_left_out, xml_text, Picture, Pictures};
 use crate::error::Result;
-use crate::layout::text_block::{Color, TextChar, TextSpan};
+use crate::layout::text_block::{Color, TextSpan};
 use office_oxide::format::DocumentFormat;
 use office_oxide::ir::{
     ColumnLayout, DocumentIR, Element, Heading, Image, ImageFormat, ImagePositioning,
@@ -103,22 +104,7 @@ pub fn pdf_to_ir(
         // benefit since rotated text would otherwise emit a horizontal
         // shape in the wrong place.
         if let Ok(chars) = doc.extract_visible_chars(page_idx) {
-            // `span_overlaps_rotated_chars` drops a span only when its nearest
-            // char is rotated (>= 5deg). When the page has NO rotated char at
-            // all (the overwhelming majority), the per-span nearest-char scan
-            // would run O(spans x chars) only to never drop anything. Gate the
-            // whole retain behind one O(chars) precheck — byte-identical output,
-            // removes the quadratic on every unrotated page.
-            let any_rotated = chars.iter().any(|c| c.rotation_degrees.abs() >= 5.0);
-            if any_rotated {
-                let horiz = chars
-                    .iter()
-                    .filter(|c| c.rotation_degrees.abs() < 5.0)
-                    .count();
-                let chars_horizontal_dominant = chars.is_empty() || horiz * 4 >= chars.len() * 3;
-                spans
-                    .retain(|s| !span_overlaps_rotated_chars(s, &chars, chars_horizontal_dominant));
-            }
+            drop_turned_spans(&mut spans, &chars);
         }
         // Drop page-pagination artifacts: PDF marked-content tags
         // headers / footers / watermarks via `Artifact` BDC blocks
@@ -140,7 +126,9 @@ pub fn pdf_to_ir(
     // a CFR-style PDF lands in the IR with `font_name=None` and the
     // round-trip falls back to Helvetica regardless of which fonts
     // the source-PDF actually used.
-    let face_lookups = doc.page_font_face_lookups().unwrap_or_default();
+    let face_lookups = doc.font_faces_of_pages().unwrap_or_default();
+    let pictures = Pictures::of(doc);
+    let rules_left = crate::limits::Allowance::of(MAX_RULES);
 
     for (page_idx, spans) in all_spans.iter().enumerate() {
         let (x1, y1, x2, y2) = doc.get_page_media_box(page_idx)?;
@@ -162,7 +150,7 @@ pub fn pdf_to_ir(
         // writers re-emit it as `<w:drawing>` / `<p:pic>`. Failures
         // (corrupted XObject, missing decoder) are silently dropped — a
         // missing image is better than a failed conversion.
-        let images = extract_page_images(doc, page_idx, page_h);
+        let images = extract_page_images(&pictures, page_idx, page_h);
         let face_lookup = face_lookups.get(page_idx).cloned().unwrap_or_default();
         // Extract horizontal rule paths (thin wide strokes / filled
         // rects). Used by `page_to_section` to emit `ThematicBreak`
@@ -170,7 +158,21 @@ pub fn pdf_to_ir(
         // preserves source rules like CFR cover's underline beneath
         // "Title 7 / Agriculture". Each entry is (y_top_pdf, width)
         // so the section builder can sort them with paragraphs.
-        let rules = extract_horizontal_rules(doc, page_idx, page_w, page_h);
+        let mut rules = extract_horizontal_rules(doc, page_idx, page_w, page_h);
+        let had_room = !rules_left.is_spent();
+        if !rules_left.take(rules.len()) {
+            rules.clear();
+            if had_room {
+                report_left_out(
+                    doc,
+                    page_idx,
+                    format!(
+                        "the horizontal rules from here on are not in the Office document: \
+                         there are more than {MAX_RULES}"
+                    ),
+                );
+            }
+        }
 
         sections.push(page_to_section(
             spans,
@@ -202,6 +204,10 @@ pub fn pdf_to_ir(
         ..Default::default()
     })
 }
+
+/// The most horizontal rules taken from one document. Its pages may share the content
+/// that draws them.
+const MAX_RULES: usize = 500_000;
 
 /// Pull `/Title`, `/Author`, `/Subject`, `/Keywords`, `/Creator`,
 /// `/Producer`, `/CreationDate`, `/ModDate` from the source PDF's
@@ -257,6 +263,9 @@ fn extract_horizontal_rules(
             });
         }
     }
+    // A bar drawn again over itself is one rule.
+    out.sort_by(|a: &HorizontalRule, b| a.y_pdf.total_cmp(&b.y_pdf));
+    out.dedup_by_key(|rule| rule.y_pdf.to_bits());
     out
 }
 
@@ -294,50 +303,6 @@ fn is_page_artifact(span: &TextSpan) -> bool {
     ) || matches!(span.artifact_type, Some(ArtifactType::Pagination(PaginationSubtype::Watermark)))
 }
 
-/// True if `span` matches a rotated char (>= 5° off horizontal) by
-/// origin proximity. The span's bbox origin is correct for rotated text
-/// even when its width/height are wrong, so we identify the originating
-/// char via origin distance and consult its `rotation_degrees`. Only
-/// active when `chars_horizontal_dominant` (per-char rotation field
-/// trustworthy); otherwise return `false` to avoid dropping legitimate
-/// spans on pages where the rotation extractor misfires.
-pub(crate) fn span_overlaps_rotated_chars(
-    span: &TextSpan,
-    chars: &[TextChar],
-    chars_horizontal_dominant: bool,
-) -> bool {
-    if !chars_horizontal_dominant {
-        return false;
-    }
-    if chars.is_empty() {
-        return false;
-    }
-    let bx = span.bbox.x;
-    let by = span.bbox.y;
-    let mut best_idx: Option<usize> = None;
-    let mut best_d2 = f32::INFINITY;
-    for (i, c) in chars.iter().enumerate() {
-        let dx = c.origin_x - bx;
-        let dy = c.origin_y - by;
-        let d2 = dx * dx + dy * dy;
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_idx = Some(i);
-        }
-    }
-    // Origin-match tolerance: if the nearest char is more than ~5pt
-    // away the span has no clear originating char — be conservative
-    // and keep it.
-    const MAX_ORIGIN_DIST: f32 = 5.0;
-    if best_d2 > MAX_ORIGIN_DIST * MAX_ORIGIN_DIST {
-        return false;
-    }
-    match best_idx {
-        Some(i) => chars[i].rotation_degrees.abs() >= 5.0,
-        None => false,
-    }
-}
-
 fn populate_metadata_from_pdf_info(doc: &crate::document::PdfDocument, metadata: &mut Metadata) {
     let trailer = doc.trailer();
     let info_ref = match trailer
@@ -353,18 +318,19 @@ fn populate_metadata_from_pdf_info(doc: &crate::document::PdfDocument, metadata:
         Err(_) => return,
     };
     let info = crate::editor::DocumentInfo::from_object(&info_obj);
+    let stated = |text: &Option<String>| text.as_deref().map(|t| xml_text(t).into_owned());
     if metadata.title.is_none() {
-        metadata.title = info.title.clone();
+        metadata.title = stated(&info.title);
     }
     if metadata.author.is_none() {
-        metadata.author = info.author.clone();
+        metadata.author = stated(&info.author);
     }
     if metadata.subject.is_none() {
-        metadata.subject = info.subject.clone();
+        metadata.subject = stated(&info.subject);
     }
     if metadata.keywords.is_empty() {
         if let Some(kw) = &info.keywords {
-            metadata.keywords = kw
+            metadata.keywords = xml_text(kw)
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
@@ -375,10 +341,10 @@ fn populate_metadata_from_pdf_info(doc: &crate::document::PdfDocument, metadata:
     // — leave the parse-to-W3CDTF for a follow-up; office writers
     // tolerate any string for the dcterms:created element.
     if metadata.created.is_none() {
-        metadata.created = info.creation_date.clone();
+        metadata.created = stated(&info.creation_date);
     }
     if metadata.modified.is_none() {
-        metadata.modified = info.mod_date.clone();
+        metadata.modified = stated(&info.mod_date);
     }
 }
 
@@ -427,28 +393,15 @@ fn positioned_image_to_element(pi: &PositionedImage) -> Element {
 }
 
 fn extract_page_images(
-    doc: &crate::document::PdfDocument,
+    pictures: &Pictures<'_>,
     page_idx: usize,
     page_h_pt: f32,
 ) -> Vec<PositionedImage> {
     // 1 pt = 12 700 EMU.
     const EMU_PER_PT: f64 = 12_700.0;
 
-    let raw = match doc.extract_images(page_idx) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-
-    let mut out = Vec::with_capacity(raw.len());
-    for img in raw {
-        let bbox = match img.bbox() {
-            Some(b) => *b,
-            None => continue,
-        };
-        let png = match img.to_png_bytes() {
-            Ok(b) if !b.is_empty() => b,
-            _ => continue,
-        };
+    let mut out = Vec::new();
+    for Picture { bbox, samples, png } in pictures.images_on(page_idx) {
         let w_emu = ((bbox.width as f64).max(1.0) * EMU_PER_PT) as u64;
         let h_emu = ((bbox.height as f64).max(1.0) * EMU_PER_PT) as u64;
         // PDF coords: y up from bottom-left. Office EMU: y down from
@@ -461,8 +414,8 @@ fn extract_page_images(
             format: Some(ImageFormat::Png),
             display_width_emu: Some(w_emu),
             display_height_emu: Some(h_emu),
-            pixel_width: Some(img.width()),
-            pixel_height: Some(img.height()),
+            pixel_width: Some(samples.0),
+            pixel_height: Some(samples.1),
             // Inline positioning (the IR Image variant). The
             // surrounding `PositionedImage` carries the absolute EMU
             // anchor; downstream emission wraps the inline Image in a
@@ -500,12 +453,7 @@ fn extract_page_images(
                 (x, y_pdf, w, h)
             })
             .collect();
-        let regions = crate::converters::form_xobject_finder::rasterize_form_and_inline_regions(
-            doc,
-            page_idx,
-            page_h_pt,
-            &existing_rects,
-        );
+        let regions = pictures.regions_on(page_idx, page_h_pt, &existing_rects);
         for ((x_pdf, y_pdf, w, h), png) in regions {
             let w_emu = ((w as f64).max(1.0) * EMU_PER_PT) as u64;
             let h_emu = ((h as f64).max(1.0) * EMU_PER_PT) as u64;
@@ -1268,7 +1216,7 @@ fn span_to_ir(
         .cloned()
         .unwrap_or_else(|| span.font_name.clone());
     IrSpan {
-        text: span.text.clone(),
+        text: xml_text(&span.text).into_owned(),
         bold: span.font_weight.is_bold(),
         italic: span.is_italic,
         font_name: real_font_name(&resolved_name),
@@ -1295,7 +1243,8 @@ fn span_to_ir(
 /// Examples that match: `F1`, `F12`, `TT1`, `C0`. Examples that
 /// don't: `Helvetica`, `Times-Roman`, `MIonic`, `AGMedFont`.
 fn real_font_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let named = xml_text(raw);
+    let trimmed = named.trim();
     if trimmed.is_empty() {
         return None;
     }

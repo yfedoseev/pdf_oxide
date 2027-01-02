@@ -473,6 +473,17 @@ fn test_is_safe_link_uri_allows_navigable_and_rejects_active_content() {
     }
 }
 
+/// A link's target is looked at no further than its scheme, which white space may precede.
+#[test]
+fn test_the_scheme_of_a_link_is_read_from_its_start() {
+    assert!(is_safe_link_uri("\u{a0} HTTPS://example.com"));
+    assert!(is_safe_link_uri(&format!("{}http://x", " ".repeat(64))));
+    assert!(!is_safe_link_uri(&format!("{}http://x", " ".repeat(65))));
+    assert!(!is_safe_link_uri(" ".repeat(70).as_str()));
+    assert!(!is_safe_link_uri("http:/"));
+    assert!(!is_safe_link_uri("htt\u{e9}://x"));
+}
+
 /// Runs under the placeholder a font that names itself nowhere is
 /// reported under are one face when one font drew them and two when two
 /// did; a name is one face with itself and with its subset-tagged forms.
@@ -2246,4 +2257,13 @@ fn test_heading_detection_off_yields_the_fixed_base() {
 fn test_page_with_no_countable_text_yields_the_fixed_base() {
     assert_eq!(base_of(&[]), 12.0);
     assert_eq!(base_of(&[(6.0, 5)]), 12.0);
+}
+
+/// What stands far before the end of a line has no say in whether it ends in a leader.
+#[test]
+fn test_a_leader_is_looked_for_at_the_end_of_a_long_line() {
+    let long = "é".repeat(10_000);
+    assert!(ends_with_a_leader(&format!("{long} ........ 5")));
+    assert!(!ends_with_a_leader(&format!("{long} 5")));
+    assert!(!ends_with_a_leader(&format!("..... {} .", " ".repeat(10_000))));
 }

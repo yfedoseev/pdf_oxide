@@ -111,6 +111,35 @@ impl Object {
         Object::String(encode_pdf_text_string(s.as_ref()))
     }
 
+    /// The size of the object in bytes, as cloning it costs: a fixed amount for
+    /// every value, plus the bytes of its strings, names, stream data and
+    /// dictionary keys, nested arrays and dictionaries included.
+    pub(crate) fn deep_size(&self) -> usize {
+        let node = std::mem::size_of::<Object>();
+        let mut size = 0usize;
+        let mut stack = vec![self];
+        while let Some(next) = stack.pop() {
+            crate::work::add(crate::work::Work::ValuesMeasured, 1);
+            size = size.saturating_add(node);
+            match next {
+                Object::String(bytes) => size = size.saturating_add(bytes.len()),
+                Object::Name(name) => size = size.saturating_add(name.len()),
+                Object::Array(items) => stack.extend(items.iter()),
+                Object::Dictionary(entries) => {
+                    size = size.saturating_add(entries.keys().map(String::len).sum::<usize>());
+                    stack.extend(entries.values());
+                },
+                Object::Stream { dict, data } => {
+                    size = size.saturating_add(data.len());
+                    size = size.saturating_add(dict.keys().map(String::len).sum::<usize>());
+                    stack.extend(dict.values());
+                },
+                _ => {},
+            }
+        }
+        size
+    }
+
     /// Get the type name of this object (without data).
     ///
     /// Returns a human-readable type name like "String", "Array", "Dictionary", etc.
@@ -430,6 +459,184 @@ fn jpx_stream_samples(_codestream: &[u8]) -> Result<Vec<u8>> {
     ))
 }
 
+/// `stream` with its `/Filter` and `/DecodeParms` in place, and what their arrays and
+/// parameter dictionaries hold: each may be a reference (§7.3.10), which `read` reads.
+/// What it cannot read, or what is no value of theirs, is left, and refused when the
+/// stream is decoded.
+pub(crate) fn with_filters_in_place<'a>(
+    stream: &'a Object,
+    read: &mut ReadObject<'_>,
+) -> std::borrow::Cow<'a, Object> {
+    let Object::Stream { dict, data } = stream else {
+        return std::borrow::Cow::Borrowed(stream);
+    };
+    let mut in_place = None;
+    for key in ["Filter", "DecodeParms"] {
+        let value = dict.get(key);
+        if let Some(value) = value.and_then(|value| filter_value_in_place(value, read)) {
+            in_place
+                .get_or_insert_with(|| dict.clone())
+                .insert(key.to_string(), value);
+        }
+    }
+    match in_place {
+        Some(dict) => std::borrow::Cow::Owned(Object::Stream {
+            dict,
+            data: data.clone(),
+        }),
+        None => std::borrow::Cow::Borrowed(stream),
+    }
+}
+
+/// Reads the object a reference names.
+type ReadObject<'r> = dyn FnMut(ObjectRef) -> Option<std::sync::Arc<Object>> + 'r;
+
+/// What the parameter dictionary of a filter holds (Tables 8, 11, 12, 13 and 14).
+pub(crate) const FILTER_PARAMETERS: [&str; 16] = [
+    "Predictor",
+    "Colors",
+    "BitsPerComponent",
+    "Columns",
+    "EarlyChange",
+    "K",
+    "EndOfLine",
+    "EncodedByteAlign",
+    "Rows",
+    "EndOfBlock",
+    "BlackIs1",
+    "DamagedRowsBeforeError",
+    "ColorTransform",
+    // A stream, which stays a reference.
+    "JBIG2Globals",
+    "Type",
+    "Name",
+];
+
+/// What `at` leads to, where references are followed from one to the next no more than a
+/// few times: they may lead back to where they began.
+fn read_through(at: ObjectRef, read: &mut ReadObject<'_>) -> Option<std::sync::Arc<Object>> {
+    const MOST_REFERENCES: usize = 8;
+    let mut at = at;
+    for _ in 0..MOST_REFERENCES {
+        let value = read(at)?;
+        match *value {
+            Object::Reference(next) => at = next,
+            _ => return Some(value),
+        }
+    }
+    None
+}
+
+/// The value of `/Filter` or `/DecodeParms` with what it refers to in place, or `None`
+/// when there is nothing to put in.
+fn filter_value_in_place(value: &Object, read: &mut ReadObject<'_>) -> Option<Object> {
+    let referred = match value {
+        Object::Reference(at) => Some(read_through(*at, read)?),
+        _ => None,
+    };
+    let Object::Array(items) = referred.as_deref().unwrap_or(value) else {
+        return filter_item_in_place(value, referred, read);
+    };
+    // No more than are decoded: a longer array is refused.
+    let read_items = (0..items.len().min(crate::decoders::MAX_FILTER_CHAIN))
+        .filter_map(|i| Some((i, filter_item_in_place(&items[i], None, read)?)));
+    let read_items: Vec<(usize, Object)> = read_items.collect();
+    if read_items.is_empty() && referred.is_none() {
+        return None;
+    }
+    let mut items = items.clone();
+    for (i, item) in read_items {
+        items[i] = item;
+    }
+    Some(Object::Array(items))
+}
+
+/// The same for the filter, or the parameters of one, that `item` is or refers to; what it
+/// refers to is `referred` where that was read.
+fn filter_item_in_place(
+    item: &Object,
+    referred: Option<std::sync::Arc<Object>>,
+    read: &mut ReadObject<'_>,
+) -> Option<Object> {
+    let referred = match (referred, item) {
+        (None, Object::Reference(at)) => Some(read_through(*at, read)?),
+        (referred, _) => referred,
+    };
+    let Object::Dictionary(parameters) = referred.as_deref().unwrap_or(item) else {
+        return plain_value(referred.as_deref()?);
+    };
+    let in_place = FILTER_PARAMETERS
+        .iter()
+        .filter(|key| **key != "JBIG2Globals");
+    let in_place = in_place.filter_map(|key| {
+        let at = parameters.get(*key)?.as_reference()?;
+        Some((key.to_string(), plain_value(&*read_through(at, read)?)?))
+    });
+    let in_place: Vec<(String, Object)> = in_place.collect();
+    if in_place.is_empty() && referred.is_none() {
+        return None;
+    }
+    // Each filter has its own copy, so nothing that is no parameter goes along.
+    let stated = FILTER_PARAMETERS.iter().filter_map(|key| {
+        let value = parameters.get(*key)?;
+        let value = plain_value(value).or_else(|| value.as_reference().map(Object::Reference))?;
+        Some((key.to_string(), value))
+    });
+    let mut parameters: std::collections::HashMap<String, Object> = stated.collect();
+    parameters.extend(in_place);
+    Some(Object::Dictionary(parameters))
+}
+
+/// A copy of `value` if it is a name, a number, a boolean or null, as a filter and each of
+/// its parameters is.
+fn plain_value(value: &Object) -> Option<Object> {
+    match value {
+        Object::Null
+        | Object::Boolean(_)
+        | Object::Integer(_)
+        | Object::Real(_)
+        | Object::Name(_) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Refuses the parameters of a filter that undoes a prediction when they are, or one of
+/// them is, a reference still: read as if there were none, the data would be wrong.
+fn ensure_parameters_in_place(
+    dict: &std::collections::HashMap<String, Object>,
+    filters: &[&str],
+    index: usize,
+) -> Result<()> {
+    if !matches!(filters[index], "FlateDecode" | "Fl" | "LZWDecode" | "LZW") {
+        return Ok(());
+    }
+    let is_reference = |value: &Object| value.as_reference().is_some();
+    let stated = dict.get("DecodeParms");
+    let own = match stated {
+        Some(Object::Array(entries)) => entries.get(index),
+        whole => whole,
+    };
+    let parameters = decode_parms_at(dict, filters, index);
+    let is_left = own.is_some_and(is_reference)
+        || parameters.is_some_and(|parameters| {
+            [
+                "Predictor",
+                "Colors",
+                "BitsPerComponent",
+                "Columns",
+                "EarlyChange",
+            ]
+            .iter()
+            .any(|key| parameters.get(*key).is_some_and(is_reference))
+        });
+    if is_left {
+        return Err(Error::InvalidPdf(
+            "the /DecodeParms of a stream lead to an object that cannot be read".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// The filters of a stream dictionary, in order, each with the decode
 /// parameters that belong to it.
 ///
@@ -458,14 +665,15 @@ pub(crate) fn filter_chain(
         },
     };
     let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
-    Ok(names
+    names
         .iter()
         .enumerate()
         .map(|(i, name)| {
+            ensure_parameters_in_place(dict, &names_ref, i)?;
             let params = decode_parms_at(dict, &names_ref, i).and_then(predictor_params);
-            (name.clone(), params)
+            Ok((name.clone(), params))
         })
-        .collect())
+        .collect()
 }
 
 /// The `/EarlyChange` of each filter of a stream dictionary, in order

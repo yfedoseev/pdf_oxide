@@ -21,6 +21,7 @@
 //! ```
 
 mod html;
+mod line_buffer;
 mod markdown;
 // For the host-only tests of `document.rs`.
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1375,13 +1376,23 @@ pub(crate) fn wraps_a_full_line(
         && (next.span.bbox.x - start).abs() <= 0.5 * fs
 }
 
+/// How far back from the end of a line its leader and its number are looked for.
+const MAX_ENTRY_END_BYTES: usize = 4_096;
+
 /// Does a line of text end in a leader run, with or without the number a
 /// contents entry ends in? Such a line is a whole entry: the line after it
 /// opens another. A run of three glyphs counts only beside an entry number;
 /// bare, three dots are a prose ellipsis. A layout heuristic: the
 /// specification has no contents pages.
 pub(crate) fn ends_with_a_leader(line: &str) -> bool {
-    let t = line.trim_end();
+    let whole = line.trim_end();
+    // A paragraph is asked at each of its lines: no more of it is read than an entry's end
+    // takes, so that a long one costs as much at each as a short one.
+    let mut from = whole.len().saturating_sub(MAX_ENTRY_END_BYTES);
+    while !whole.is_char_boundary(from) {
+        from += 1;
+    }
+    let t = &whole[from..];
     // A page number set directly against the leader (`Chapter 1 ......1`): the
     // digits are the entry's number, and the run before them must be a leader
     // run of five or more, since a short one beside a number is an ellipsis.
@@ -1392,8 +1403,9 @@ pub(crate) fn ends_with_a_leader(line: &str) -> bool {
             .rev()
             .take_while(|c| toc_detector::is_leader_glyph(*c) || c.is_whitespace())
             .filter(|c| toc_detector::is_leader_glyph(*c))
+            .take(toc_detector::LEADER_GLYPHS)
             .count()
-            >= toc_detector::LEADER_GLYPHS
+            == toc_detector::LEADER_GLYPHS
     {
         return true;
     }
@@ -1412,6 +1424,7 @@ pub(crate) fn ends_with_a_leader(line: &str) -> bool {
         .rev()
         .take_while(|c| toc_detector::is_leader_glyph(*c) || c.is_whitespace())
         .filter(|c| toc_detector::is_leader_glyph(*c))
+        .take(toc_detector::LEADER_GLYPHS)
         .count();
     // A short run is an ellipsis unless an entry number follows it.
     leaders >= toc_detector::LEADER_GLYPHS || (leaders >= 3 && without_number.len() != t.len())
@@ -2755,13 +2768,27 @@ pub(crate) fn run_links<'a>(spans: impl IntoIterator<Item = &'a OrderedTextSpan>
     }
 }
 
+/// Whether `uri` has a scheme that is made a link. Only its start is looked at, since this
+/// is asked for each run of text under the link.
 pub(crate) fn is_safe_link_uri(uri: &str) -> bool {
-    let lower = uri.trim_start().to_ascii_lowercase();
+    /// The most white space before the scheme.
+    const MAX_BLANKS: usize = 64;
+    let start = uri
+        .char_indices()
+        .take(MAX_BLANKS + 1)
+        .find(|(_, c)| !c.is_whitespace());
+    let Some((start, _)) = start else {
+        return false;
+    };
+    let uri = &uri.as_bytes()[start..];
     [
         "http://", "https://", "mailto:", "tel:", "ftp://", "ftps://",
     ]
     .iter()
-    .any(|scheme| lower.starts_with(scheme))
+    .any(|scheme| {
+        let head = uri.get(..scheme.len());
+        head.is_some_and(|head| head.eq_ignore_ascii_case(scheme.as_bytes()))
+    })
 }
 
 /// Whether a structure-tree role marks the span as part of a list item.
@@ -4539,12 +4566,18 @@ pub(crate) fn cell_spans_need_space(prev: &TextSpan, span: &TextSpan) -> bool {
 /// needs no space added either way.
 pub(crate) fn ends_with_word_hyphen(line: &str) -> bool {
     let trimmed = line.trim_end();
+    word_hyphen_ends(trimmed, trimmed.len() != line.len())
+}
+
+/// As [`ends_with_word_hyphen`] of the line `trimmed`, which ends in no white space, for
+/// one that knows where its text ends: `has_space_after` tells whether white space follows.
+pub(crate) fn word_hyphen_ends(trimmed: &str, has_space_after: bool) -> bool {
     let mut rev = trimmed.chars().rev();
     if rev.next() != Some('-') {
         return false;
     }
     let attached = rev.next().is_some_and(|c| c != '-' && !c.is_whitespace());
-    attached || trimmed.len() != line.len()
+    attached || has_space_after
 }
 
 /// Whether a line ending in `last` joins the next line, starting with
@@ -4612,8 +4645,8 @@ pub(crate) fn hyphenated_wrap_len(
     attested: &std::collections::HashSet<String>,
     hyphens_declared: bool,
 ) -> Option<WrapClose> {
-    let head = line.trim_end_matches(' ');
     let tail_starts = next.trim_start().chars().next()?;
+    let head = line.trim_end_matches(' ');
     if let Some(before) = head.strip_suffix('\u{00AD}') {
         // The character before the marker may itself be part of the word. A
         // compound hyphenated at its own hyphen is written `Cross-` + U+00AD:

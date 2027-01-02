@@ -177,7 +177,10 @@ impl IccProfile {
     /// component count against the header's colour-space signature.
     /// Returns `None` if the header is invalid or the component counts
     /// contradict each other.
-    pub fn parse(bytes: Vec<u8>, declared_n: u8) -> Option<Self> {
+    ///
+    /// What the data has after the size its header states is no part of the
+    /// profile and is not kept.
+    pub fn parse(mut bytes: Vec<u8>, declared_n: u8) -> Option<Self> {
         let header = IccHeader::parse(&bytes)?;
         // Cross-check: the header's colorSpace signature must imply the
         // same component count the PDF dict said. PDF 32000-1 §8.6.5.5:
@@ -187,6 +190,11 @@ impl IccProfile {
             if hdr_n != declared_n {
                 return None;
             }
+        }
+        let stated = usize::try_from(u32::from_be_bytes(*bytes.first_chunk()?)).ok()?;
+        if (128..bytes.len()).contains(&stated) {
+            bytes.truncate(stated);
+            bytes.shrink_to_fit();
         }
         let hash = {
             use std::hash::{Hash, Hasher};
@@ -267,6 +275,24 @@ impl Transform {
             intent,
             source_components: n,
             inner,
+        }
+    }
+
+    /// The transform that [`Self::new_srgb_target`] gives where no backend reads `profile`:
+    /// colours are converted as device colours of as many components.
+    #[cfg_attr(
+        not(any(feature = "icc-qcms", feature = "icc-lcms2")),
+        allow(dead_code)
+    )] // a CMM
+    pub(crate) fn without_profile_conversion(
+        profile: Arc<IccProfile>,
+        intent: RenderingIntent,
+    ) -> Self {
+        Self {
+            source_components: profile.n_components(),
+            source_profile: profile,
+            intent,
+            inner: None,
         }
     }
 

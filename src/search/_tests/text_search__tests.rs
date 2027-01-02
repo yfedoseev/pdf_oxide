@@ -77,6 +77,7 @@ fn test_build_text_with_positions() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "Hello".to_string(),
@@ -121,6 +122,7 @@ fn test_build_text_with_positions() {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: "World".to_string(),
@@ -364,4 +366,40 @@ fn test_a_run_holding_a_replacement_text_keeps_its_box_and_says_so() {
     let (bbox, _, from_glyphs) = measured(&spans, 1, 2);
     assert_spans_x(&bbox, 0.0, 20.0);
     assert!(!from_glyphs);
+}
+
+/// The place of a match is found among the spans in order, not by a look at every span of
+/// the page for each match.
+#[test]
+fn test_a_match_looks_only_at_its_spans() {
+    let spans: Vec<TextSpan> = (0..500)
+        .map(|n| run("ab", n as f32, 1.0, vec![n as f32, n as f32 + 0.5], vec![0.5; 2]))
+        .collect();
+    let index = SearchPageIndex::from_spans(&spans);
+    crate::work::reset();
+    for n in 0..500 {
+        // The `b` of a span and the `a` of the next; the last has no next one.
+        let (_, boxes, from_glyphs) =
+            TextSearcher::compute_match_bbox(3 * n + 1, 3 * n + 4, &index, &spans);
+        let x = n as f32;
+        let mut expected = vec![(x + 0.5, x + 1.0), (x + 1.0, x + 1.5)];
+        expected.truncate(500 - n);
+        assert_eq!(boxes.iter().map(spans_x).collect::<Vec<_>>(), expected, "match {n}");
+        assert!(from_glyphs);
+    }
+    assert!(crate::work::count(crate::work::Work::SpansSearched) <= 1500);
+}
+
+/// The places of a replacement text besides its box are listed for each match in it, until
+/// there are too many; then the box around them stands for them.
+#[test]
+fn test_very_many_matches_in_a_replacement_text_share_a_box() {
+    let others = [Rect::new(0.0, 0.0, 1.0, 1.0), Rect::new(5.0, 7.0, 1.0, 1.0)];
+    let mut measures = Measures::new();
+    assert_eq!(measures.boxes_to_list(0, &others), others);
+    measures.boxes_left = 1;
+    let around = [Rect::new(0.0, 0.0, 6.0, 8.0)];
+    assert_eq!(measures.boxes_to_list(0, &others), around);
+    assert_eq!(measures.boxes_to_list(1, &[]), []);
+    assert_eq!(measures.boxes_to_list(0, &others), around);
 }

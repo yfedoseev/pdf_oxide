@@ -2,7 +2,9 @@
 //!
 //! Trades expressiveness for cheap traversal: every node is an entry
 //! in `Dom::nodes`; references between nodes are `NodeId` (a `u32`
-//! index). Sibling iteration walks parent's `children` vector directly.
+//! index). Sibling iteration walks parent's `children` vector directly;
+//! a node's place in that vector comes from a table kept per `Dom`,
+//! not from a search of the vector.
 //!
 //! [`DomElement`] is a `Copy` handle pairing a `NodeId` with a
 //! `&Dom`. It implements [`super::super::css::Element`] so the cascade
@@ -15,6 +17,9 @@
 //! full WHATWG insertion-mode state machine is *not* implemented —
 //! The current implementation documents that callers needing wild-HTML tolerance should
 //! preprocess.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::html_css::css::matcher::{Element, ElementChildren};
 
@@ -66,6 +71,27 @@ pub struct Node {
 pub struct Dom {
     /// All nodes, including the synthetic Document root at index 0.
     pub nodes: Vec<Node>,
+    /// Sibling positions, one entry per node in `nodes`. Computed from
+    /// `nodes` on the first position query and never recomputed, so
+    /// `nodes` must be complete before selectors are matched.
+    siblings: OnceLock<Vec<SiblingInfo>>,
+}
+
+/// A node's place among the children of its parent. The four counts
+/// are 1-based, the way the `:nth-*` pseudo-classes number things, and
+/// take element nodes only into account.
+#[derive(Debug, Clone, Copy)]
+struct SiblingInfo {
+    /// Index into the parent's `children`.
+    child_index: u32,
+    /// Position among the element siblings.
+    index: u32,
+    /// Number of element siblings, counting this one.
+    count: u32,
+    /// Position among the element siblings that share its tag.
+    index_of_type: u32,
+    /// Number of element siblings that share its tag, counting this one.
+    count_of_type: u32,
 }
 
 impl Dom {
@@ -73,6 +99,7 @@ impl Dom {
     pub fn new() -> Self {
         let mut d = Self {
             nodes: Vec::with_capacity(64),
+            siblings: OnceLock::new(),
         };
         d.nodes.push(Node {
             kind: NodeKind::Document,
@@ -125,6 +152,61 @@ impl Dom {
     pub fn find_by_tag(&self, name: &str) -> Option<NodeId> {
         self.find_element(|tag, _| tag == name)
     }
+
+    /// Sibling positions of node `id`.
+    ///
+    /// Every rule asks for these of every element, so the first query finds
+    /// those of all nodes in one pass.
+    fn sibling_info(&self, id: NodeId) -> SiblingInfo {
+        let table = self.siblings.get_or_init(|| index_siblings(&self.nodes));
+        // A node put in after the table was made stands for itself.
+        table.get(id as usize).copied().unwrap_or(ALONE)
+    }
+}
+
+/// A node that appears in no `children` list is its own only sibling.
+const ALONE: SiblingInfo = SiblingInfo {
+    child_index: 0,
+    index: 1,
+    count: 1,
+    index_of_type: 1,
+    count_of_type: 1,
+};
+
+/// Build the table behind [`Dom::sibling_info`] in one sweep over the
+/// arena, parent by parent.
+fn index_siblings(nodes: &[Node]) -> Vec<SiblingInfo> {
+    let mut info = vec![ALONE; nodes.len()];
+    let mut of_type: HashMap<&str, u32> = HashMap::new();
+    for parent in nodes {
+        if parent.children.is_empty() {
+            continue;
+        }
+        of_type.clear();
+        let mut elements = 0u32;
+        for (&kid, child_index) in parent.children.iter().zip(0u32..) {
+            let slot = &mut info[kid as usize];
+            slot.child_index = child_index;
+            if let NodeKind::Element { tag, .. } = &nodes[kid as usize].kind {
+                let same_tag = of_type.entry(tag.as_str()).or_insert(0);
+                *same_tag += 1;
+                elements += 1;
+                slot.index = elements;
+                slot.index_of_type = *same_tag;
+            }
+        }
+        // Totals have to wait until the whole child list has been read.
+        for &kid in &parent.children {
+            if let NodeKind::Element { tag, .. } = &nodes[kid as usize].kind {
+                let slot = &mut info[kid as usize];
+                slot.count = elements;
+                if let Some(&same_tag) = of_type.get(tag.as_str()) {
+                    slot.count_of_type = same_tag;
+                }
+            }
+        }
+    }
+    info
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -429,6 +511,17 @@ impl<'a> DomElement<'a> {
     pub fn attrs(&self) -> &[(String, String)] {
         self.elem().1
     }
+
+    fn siblings(&self) -> SiblingInfo {
+        self.dom.sibling_info(self.id)
+    }
+
+    /// Where this node is in `kids`, the child list of its parent, or
+    /// `None` when that list does not contain it.
+    fn child_index(&self, kids: &[NodeId]) -> Option<usize> {
+        let pos = self.siblings().child_index as usize;
+        (kids.get(pos) == Some(&self.id)).then_some(pos)
+    }
 }
 
 impl<'a> Element for DomElement<'a> {
@@ -476,7 +569,7 @@ impl<'a> Element for DomElement<'a> {
     fn prev_element_sibling(&self) -> Option<Self> {
         let p = self.node().parent?;
         let kids = &self.dom.nodes[p as usize].children;
-        let pos = kids.iter().position(|&k| k == self.id)?;
+        let pos = self.child_index(kids)?;
         for &kid in kids[..pos].iter().rev() {
             if matches!(self.dom.nodes[kid as usize].kind, NodeKind::Element { .. }) {
                 return Some(DomElement {
@@ -490,7 +583,7 @@ impl<'a> Element for DomElement<'a> {
     fn next_element_sibling(&self) -> Option<Self> {
         let p = self.node().parent?;
         let kids = &self.dom.nodes[p as usize].children;
-        let pos = kids.iter().position(|&k| k == self.id)?;
+        let pos = self.child_index(kids)?;
         for &kid in &kids[pos + 1..] {
             if matches!(self.dom.nodes[kid as usize].kind, NodeKind::Element { .. }) {
                 return Some(DomElement {
@@ -500,6 +593,20 @@ impl<'a> Element for DomElement<'a> {
             }
         }
         None
+    }
+    // The four counts below default, in the trait, to a walk along the
+    // sibling list on every call; here each is read from the table.
+    fn sibling_index(&self) -> usize {
+        self.siblings().index as usize
+    }
+    fn sibling_count(&self) -> usize {
+        self.siblings().count as usize
+    }
+    fn sibling_index_of_type(&self) -> usize {
+        self.siblings().index_of_type as usize
+    }
+    fn sibling_count_of_type(&self) -> usize {
+        self.siblings().count_of_type as usize
     }
     fn is_empty(&self) -> bool {
         // No element children and no non-whitespace text.

@@ -231,3 +231,28 @@ fn empty_selector_errors() {
     let res = parse_selector_list(&[]);
     assert!(matches!(res, Err(SelectorParseError::Empty)));
 }
+
+/// `:has()` is not valid within `:has()`, however it is wrapped; beside another it is.
+#[test]
+fn test_a_has_within_a_has_is_refused() {
+    let selectors = |css: &str| match &parse_stylesheet(css).unwrap().rules[0] {
+        Rule::Qualified(rule) => parse_selector_list(&rule.prelude).map(|l| l.selectors.len()),
+        _ => unreachable!(),
+    };
+    for css in [
+        ":has(:has(q)) {}",
+        "div:has(p :has(q)) {}",
+        ":has(:not(:is(p:has(q)))) {}",
+        ":has(a, b :where(:has(q)) c) {}",
+    ] {
+        let refused = selectors(css).unwrap_err().to_string();
+        assert_eq!(refused, SelectorParseError::Other(":has() nested inside :has()").to_string());
+    }
+    for css in [
+        ":has(q):has(p) {}",
+        ":is(:has(q)) :has(p) {}",
+        ":not(:has(:is(p, q))) {}",
+    ] {
+        assert_eq!(selectors(css).unwrap(), 1, "{css}");
+    }
+}

@@ -899,6 +899,7 @@ impl MarkdownConverter {
                 wmode: 0,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 rtl_draw_logical: false,
                 visual_order: false,
@@ -986,14 +987,26 @@ impl MarkdownConverter {
             return text.to_string();
         }
 
+        // Each match is judged by what stands beside it: looking for it in the
+        // whole text again cost the text's length for every address.
+        let follows = |text: &str, caps: &Captures, before: &str| {
+            caps.get(1)
+                .is_some_and(|found| text[..found.start()].ends_with(before))
+        };
+        let is_bracketed = |text: &str, caps: &Captures| {
+            follows(text, caps, "[")
+                && caps
+                    .get(1)
+                    .is_some_and(|found| text[found.end()..].starts_with(']'))
+        };
         let mut result = text.to_string();
 
         if might_have_url {
             result = RE_URL
-                .replace_all(&result, |caps: &Captures| {
+                .replace_all(text, |caps: &Captures| {
                     let url = &caps[1];
                     // Don't format if already part of a markdown link
-                    if text.contains(&format!("[{}]", url)) {
+                    if is_bracketed(text, caps) || follows(text, caps, "](") {
                         url.to_string()
                     } else {
                         format!("[{}]({})", url, url)
@@ -1007,8 +1020,10 @@ impl MarkdownConverter {
                 .replace_all(&result, |caps: &Captures| {
                     let email = &caps[1];
                     // Don't format if already part of a markdown link or URL
-                    if result.contains(&format!("[{}]", email))
-                        || result.contains(&format!("//{}", email))
+                    if is_bracketed(&result, caps)
+                        || ["//", "](", "](mailto:"]
+                            .iter()
+                            .any(|before| follows(&result, caps, before))
                     {
                         email.to_string()
                     } else {
@@ -1188,6 +1203,32 @@ mod tests {
             .enumerate()
             .map(|(i, c)| mock_char(c, x + (i as f32 * 7.0), y, font_size, bold))
             .collect()
+    }
+
+    /// An address is made a link unless it stands in one; what is elsewhere in the text
+    /// does not matter to it.
+    #[test]
+    fn test_addresses_are_linked_by_what_stands_beside_them() {
+        for (text, expected) in [
+            (
+                "[https://a.test] and https://a.test",
+                "[https://a.test] and [https://a.test](https://a.test)",
+            ),
+            (
+                "[https://a.test](https://a.test) https://b.test",
+                "[https://a.test](https://a.test) [https://b.test](https://b.test)",
+            ),
+            (
+                "[me@a.test](mailto:me@a.test), me@a.test",
+                "[me@a.test](mailto:me@a.test), [me@a.test](mailto:me@a.test)",
+            ),
+            (
+                "https://me@a.test me@a.test",
+                "[https://me@a.test](https://me@a.test) [me@a.test](mailto:me@a.test)",
+            ),
+        ] {
+            assert_eq!(MarkdownConverter::format_links(text), expected);
+        }
     }
 
     #[test]
@@ -1429,6 +1470,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Hello".to_string(),
@@ -1469,6 +1511,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "   ".to_string(), // Whitespace only - should be filtered
@@ -1509,6 +1552,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "World".to_string(),
@@ -1571,6 +1615,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Section".to_string(),
@@ -1611,6 +1656,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "---".to_string(), // Punctuation only, but marked bold
@@ -1651,6 +1697,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Content".to_string(),
@@ -1717,6 +1764,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Year:".to_string(),
@@ -1757,6 +1805,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "2024".to_string(), // Numeric, should be bold if marked
@@ -1822,6 +1871,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Title".to_string(),
@@ -1862,6 +1912,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: " ".to_string(), // Whitespace - should be filtered
@@ -1904,6 +1955,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "...".to_string(), // Punctuation - should be neutralized
@@ -1942,6 +1994,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "  \n  ".to_string(), // Mixed whitespace - should be filtered
@@ -1982,6 +2035,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Content".to_string(),
@@ -2189,6 +2243,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "Content".to_string(),
@@ -2229,6 +2284,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "  \n  ".to_string(), // Whitespace with newlines
@@ -2269,6 +2325,7 @@ mod tests {
                 provenance: None,
                 snap_shift: 0.0,
                 drawn_parts: Vec::new(),
+                past_pen: Vec::new(),
                 text_rise: 0.0,
                 artifact_type: None,
                 text: "More".to_string(),
@@ -2322,6 +2379,7 @@ mod tests {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),

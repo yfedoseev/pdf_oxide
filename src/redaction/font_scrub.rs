@@ -17,9 +17,11 @@
 //! Codes still used by surviving text keep their width and mapping (we
 //! must not break visible glyphs). This is the pure transform over an
 //! abstract per-font model so the security-critical logic is
-//! exhaustively unit-testable in isolation; wiring it to real font
-//! dictionaries / font cloning for shared fonts is the integration step
-//! (plan T8/T11). It performs no I/O and cannot itself under-redact.
+//! exhaustively unit-testable in isolation. It performs no I/O.
+//!
+//! A save of a redacted document does not use it: with the entries of a font
+//! for a whole alphabet, the ones reset here are the ones that were redacted.
+//! The editor writes what is still shown instead, and nothing else.
 
 use std::collections::{BTreeMap, BTreeSet};
 

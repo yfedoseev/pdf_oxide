@@ -31,14 +31,18 @@
 //! paints less. This mirrors the pre-existing "unsupported shading →
 //! leave unpainted" behaviour when nothing at all can be decoded.
 
+use crate::cache::MutexExt;
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::Object;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tiny_skia::{Mask, Pixmap, Transform};
 
 pub(crate) use crate::functions::pdf_function::{
-    eval_pdf_function, prepare_function, stitching_breakpoints, PreparedFunction,
+    eval_pdf_function, exponential_entries, prepare_function, prepare_within,
+    stitching_breakpoints, PreparedFunction, Room,
 };
 
 /// Hard cap on the number of triangles rasterised for one shading. Meshes
@@ -51,10 +55,188 @@ const MAX_SUBDIV: usize = 10;
 /// Upper bound on the Type 1 domain sampling grid (N×N nodes).
 const MAX_TYPE1_GRID: usize = 128;
 
+/// What the mesh and function-based shadings of one page may still cost.
+///
+/// A shading is painted again for every `sh` and every fill with its pattern, and
+/// each of its triangles may cover the page, so a cap for one shading does not
+/// bound a page. One unit is a bit read.
+pub(crate) struct MeshBudget {
+    left: AtomicU64,
+}
+
+/// Units one page may spend: over a hundred layers of a 300 dpi A4 page.
+const MAX_MESH_WORK: u64 = 1 << 32;
+/// Units for a pixel of a triangle, of which a row it reaches costs one more.
+const PIXEL_WORK: u64 = 2;
+/// Units for a triangle beside its pixels.
+const TRIANGLE_WORK: u64 = 16;
+/// Units for a cell of a patch beside its two triangles: four points of its surface.
+const CELL_WORK: u64 = 32;
+/// Units for a colour worked out from its components, beside the steps of the
+/// calculator functions run for it.
+const COLOUR_WORK: u64 = 64;
+
+impl Default for MeshBudget {
+    fn default() -> Self {
+        Self::of(MAX_MESH_WORK)
+    }
+}
+
+impl MeshBudget {
+    fn of(work: u64) -> Self {
+        Self {
+            left: AtomicU64::new(work),
+        }
+    }
+
+    /// Take `work`; when less is left, say so, once, and refuse from then on.
+    pub(crate) fn take(&self, work: u64) -> bool {
+        let left = self.left.load(Ordering::Relaxed);
+        // Nothing left is how a spent one is known.
+        let rest = left.checked_sub(work).filter(|rest| *rest > 0);
+        self.left.store(rest.unwrap_or(0), Ordering::Relaxed);
+        if rest.is_none() && left > 0 {
+            crate::rendering::page_renderer::report_skipped(
+                "the shadings and graphics states of the page cost more than a page's budget; \
+                 not all of them are used"
+                    .to_string(),
+            );
+        }
+        rest.is_some()
+    }
+
+    pub(crate) fn is_spent(&self) -> bool {
+        self.left.load(Ordering::Relaxed) == 0
+    }
+}
+
 /// A colour resolver: maps colour-space components (already in the
 /// shading's `/ColorSpace`) to straight-alpha RGBA. Supplied by the
 /// renderer so mesh colours travel the standard §8.6 resolution path.
 pub(crate) type ColorResolver<'a> = dyn Fn(&[f32]) -> Option<(f32, f32, f32, f32)> + 'a;
+
+/// How many distinct features a one-input shading function can have
+/// across its domain, and whether it is a stitching function: the
+/// `/Functions` count of a type 3 function (§7.10.4, `true`), the first
+/// `/Size` of a type 0 sampled function (§7.10.2, `false`), the largest
+/// of those across an array of functions, and `(0, false)` for the
+/// smooth types (2 and 4).
+fn feature_count(func: &Object, doc: &PdfDocument) -> (usize, bool) {
+    match func {
+        // As evaluation takes an array: of no more than these, and of no array.
+        Object::Array(items) if items.len() > crate::limits::MAX_COLOUR_COMPONENTS => (0, false),
+        Object::Array(items) => items
+            .iter()
+            .filter_map(|f| doc.resolve_shared(f).ok())
+            .filter(|f| f.as_array().is_none())
+            .map(|f| feature_count(&f, doc))
+            .max()
+            .unwrap_or((0, false)),
+        _ => {
+            let Some(dict) = func.as_dict() else {
+                return (0, false);
+            };
+            let entry = |key: &str| dict.get(key).and_then(|o| doc.resolve_shared(o).ok());
+            match dict.get("FunctionType").and_then(|o| o.as_integer()) {
+                Some(3) => (
+                    entry("Functions")
+                        .and_then(|f| f.as_array().map(|a| a.len()))
+                        .unwrap_or(0),
+                    true,
+                ),
+                Some(0) => (
+                    entry("Size")
+                        .and_then(|s| {
+                            s.as_array()
+                                .and_then(|a| a.first())
+                                .and_then(|o| o.as_integer())
+                        })
+                        .map(|n| n.max(0) as usize)
+                        .unwrap_or(0),
+                    false,
+                ),
+                _ => (0, false),
+            }
+        },
+    }
+}
+
+/// The `/Function` of a shading, prepared to be asked for many colours.
+pub(crate) struct ShadingFunction {
+    function: std::sync::Arc<Object>,
+    prepared: PreparedFunction,
+    /// How many pieces or samples it has, and whether it is a stitching function.
+    pub(crate) features: (usize, bool),
+    /// Where it jumps, for each pair of ends that was asked for.
+    jumps: std::sync::Mutex<HashMap<[u64; 2], std::sync::Arc<[f64]>>>,
+    room: Room,
+}
+
+/// What one function or piece looked at for a jump costs of the room: the entry it may leave
+/// behind, and the reading of its numbers.
+const JUMP_SEARCH_BYTES: usize = 64;
+
+impl ShadingFunction {
+    /// The function `stated` is or refers to, within `room` for what is kept of it; `None`
+    /// when it does not load. One there is no room for has no value, unless it is an
+    /// exponential one, which costs next to nothing to read again.
+    pub(crate) fn read(stated: &Object, doc: &PdfDocument, room: &Room) -> Option<Self> {
+        let function = doc.resolve_in_the_clear(stated).ok()?;
+        if let Some(entries) = exponential_entries(&function, doc) {
+            return Some(Self {
+                function: std::sync::Arc::new(entries),
+                prepared: PreparedFunction::Nothing,
+                features: (0, false),
+                jumps: std::sync::Mutex::default(),
+                room: room.clone(),
+            });
+        }
+        let prepared = if room.take(function.deep_size()) {
+            prepare_within(&function, doc, room)
+        } else {
+            PreparedFunction::Unusable
+        };
+        let (function, features) = match prepared {
+            PreparedFunction::Unusable => (std::sync::Arc::new(Object::Null), (0, false)),
+            _ => {
+                let features = feature_count(&function, doc);
+                (function.into_shared(), features)
+            },
+        };
+        Some(Self {
+            function,
+            prepared,
+            features,
+            jumps: std::sync::Mutex::default(),
+            room: room.clone(),
+        })
+    }
+
+    pub(crate) fn eval(&self, inputs: &[f32], doc: &PdfDocument) -> Option<Vec<f32>> {
+        eval_pdf_function(&self.function, doc, inputs, &self.prepared)
+    }
+
+    /// Where it jumps between `low` and `high` ([`stitching_breakpoints`]). They are looked
+    /// for once; with no room left the function has none.
+    pub(crate) fn breakpoints(&self, doc: &PdfDocument, low: f64, high: f64) -> Arc<[f64]> {
+        let ends = [low.to_bits(), high.to_bits()];
+        if let Some(known) = self.jumps.lock_or_recover().get(&ends) {
+            return Arc::clone(known);
+        }
+        let mut jumps = Vec::new();
+        if !self.room.is_spent() {
+            let (found, looked_at) = stitching_breakpoints(&self.function, doc, (low, high));
+            if self.room.take(looked_at.saturating_mul(JUMP_SEARCH_BYTES)) {
+                jumps = found;
+            }
+        }
+        let jumps: Arc<[f64]> = jumps.into();
+        self.jumps
+            .lock_or_recover()
+            .insert(ends, Arc::clone(&jumps));
+        jumps
+    }
+}
 
 /// Entry point invoked from the `sh`/`render_shading` dispatcher for
 /// shading types tiny-skia cannot express as a gradient shader.
@@ -69,48 +251,57 @@ pub(crate) type ColorResolver<'a> = dyn Fn(&[f32]) -> Option<(f32, f32, f32, f32
 pub(crate) fn render_mesh_shading(
     pixmap: &mut Pixmap,
     shading: &HashMap<String, Object>,
-    shading_obj: &Object,
+    named: &Object,
+    function: Option<&ShadingFunction>,
     shading_type: i64,
     transform: Transform,
     doc: &PdfDocument,
     clip_mask: Option<&Mask>,
+    budget: &MeshBudget,
     resolve_color: &ColorResolver<'_>,
 ) -> Result<()> {
+    if budget.is_spent() {
+        return Ok(());
+    }
     // The optional `/Function` remaps a single parametric value carried by
     // each vertex/patch corner (or, for Type 1, the 2-D domain point) into
     // the shading colour space's components. When absent the stream carries
     // the colour-space components directly.
-    let function = shading
-        .get("Function")
-        .and_then(|f| doc.resolve_object(f).ok());
-
     // Resolve a set of stream/function colour components to RGBA, routing
     // through `/Function` first when present.
     //
     // `to_rgba` runs once per grid point — up to 129x129 for a Type 1 shading —
     // so anything the evaluation recomputes from the function object costs the
-    // grid rather than being paid once. Work all of it out here: a type 0
-    // function's sample stream, a type 4 function's compiled program, and the
-    // same for every member of the array form.
-    let prepared = match function.as_ref() {
-        Some(f) => prepare_function(f, doc),
-        None => PreparedFunction::Nothing,
-    };
+    // grid rather than being paid once. A `ShadingFunction` has all of it worked
+    // out: a type 0 function's sample stream, a type 4 function's compiled
+    // program, and the same for every member of the array form.
 
     let to_rgba = |comps: &[f32]| -> (f32, f32, f32, f32) {
-        let cs_comps: Vec<f32> = match &function {
-            Some(f) => {
-                eval_pdf_function(f, doc, comps, &prepared).unwrap_or_else(|| comps.to_vec())
-            },
-            None => comps.to_vec(),
-        };
-        resolve_color(&cs_comps).unwrap_or((0.0, 0.0, 0.0, 1.0))
+        if budget.is_spent() {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let before = crate::functions::steps_run();
+        let cs_comps: Vec<f32> = function
+            .and_then(|function| function.eval(comps, doc))
+            .unwrap_or_else(|| comps.to_vec());
+        let colour = resolve_color(&cs_comps).unwrap_or((0.0, 0.0, 0.0, 1.0));
+        budget.take(COLOUR_WORK + (crate::functions::steps_run() - before));
+        colour
     };
 
     match shading_type {
-        1 => render_function_based(pixmap, shading, transform, clip_mask, &to_rgba),
+        1 => render_function_based(pixmap, shading, transform, clip_mask, budget, &to_rgba),
         4..=7 => {
-            let data = match shading_obj.decode_stream_data() {
+            let before = crate::decoders::bytes_decoded();
+            let decoded = doc.stream_data_at(named);
+            // What the filters made counts, also in a stream that then failed, and
+            // what is read of one that has none.
+            let length = decoded.as_ref().map_or(0, Vec::len) as u64;
+            let cost = (crate::decoders::bytes_decoded() - before).max(length);
+            if !budget.take(cost.saturating_mul(8)) {
+                return Ok(());
+            }
+            let data = match decoded {
                 Ok(d) => d,
                 Err(e) => {
                     log::debug!("Mesh shading type {shading_type}: stream decode failed: {e}");
@@ -130,41 +321,49 @@ pub(crate) fn render_mesh_shading(
             // does the function colour the result. Without one, the colour
             // components themselves interpolate.
             let parametric = function.is_some() && params.ncomps() == 1;
-            match shading_type {
-                4 | 5 => {
-                    let tris = if shading_type == 4 {
-                        decode_type4_stream(&data, &params, MAX_TRIANGLES)
-                    } else {
-                        decode_type5_stream(&data, &params, MAX_TRIANGLES)
-                    };
-                    let shade = if parametric {
-                        Shade::parametric(
-                            tris.iter()
-                                .flatten()
-                                .filter_map(|v| v.comps.first().copied()),
-                            &to_rgba,
-                        )
-                    } else {
-                        Shade::Colour(&to_rgba)
-                    };
-                    rasterize_raw_triangles(pixmap, &tris, transform, clip_mask, &shade);
-                },
-                6 | 7 => {
-                    let is_tensor = shading_type == 7;
-                    let patches = decode_patches(&data, is_tensor, &params, MAX_PATCHES);
-                    let shade = if parametric {
-                        Shade::parametric(
-                            patches
-                                .iter()
-                                .flat_map(|p| p.colors.iter().filter_map(|c| c.first().copied())),
-                            &to_rgba,
-                        )
-                    } else {
-                        Shade::Colour(&to_rgba)
-                    };
-                    render_patches(pixmap, &patches, is_tensor, transform, clip_mask, &shade);
-                },
-                _ => unreachable!(),
+            let shade_of = |range: Option<(f32, f32)>| match range {
+                Some(range) => Shade::parametric(range, &to_rgba),
+                None => Shade::Colour(&to_rgba),
+            };
+            // The mesh is read as it is painted, and with a parametric value once
+            // before that, for the range the value spans: it is never held, as it
+            // is many times the size of its stream.
+            if shading_type <= 5 {
+                let each_triangle = |each: EachTriangle<'_>| match shading_type {
+                    4 => each_type4_triangle(&data, &params, MAX_TRIANGLES, each),
+                    _ => each_type5_triangle(&data, &params, MAX_TRIANGLES, each),
+                };
+                let range = parametric.then(|| {
+                    let mut range = NO_RANGE;
+                    each_triangle(&mut |tri| {
+                        widen(&mut range, tri.iter().map(|v| v.comps.as_slice()));
+                        true
+                    });
+                    range
+                });
+                let shade = shade_of(range);
+                each_triangle(&mut |tri| {
+                    rasterize_raw_triangle(pixmap, tri, transform, clip_mask, budget, &shade);
+                    !budget.is_spent()
+                });
+            } else {
+                let is_tensor = shading_type == 7;
+                let each_patch = |each: EachPatch<'_>| {
+                    each_mesh_patch(&data, is_tensor, &params, MAX_PATCHES, each)
+                };
+                let range = parametric.then(|| {
+                    let mut range = NO_RANGE;
+                    each_patch(&mut |patch| {
+                        widen(&mut range, patch.colors.iter().map(Vec::as_slice));
+                        true
+                    });
+                    range
+                });
+                let shade = shade_of(range);
+                each_patch(&mut |patch| {
+                    render_patch(pixmap, patch, is_tensor, transform, clip_mask, budget, &shade);
+                    !budget.is_spent()
+                });
             }
             Ok(())
         },
@@ -278,7 +477,7 @@ impl MeshParams {
             .map(|c| (num(&c[0]), num(&c[1])))
             .collect();
         // Need at least the x and y ranges plus one colour component.
-        if decode.len() < 3 {
+        if decode.len() < 3 || decode.len() - 2 > crate::limits::MAX_COLOUR_COMPONENTS {
             return None;
         }
         let vertices_per_row = shading
@@ -334,17 +533,20 @@ struct RawVertex {
 // Type 4 — free-form Gouraud triangles.
 // ===========================================================================
 
-/// Decode a Type 4 free-form Gouraud-triangle stream into raw triangles.
+/// What is done with each triangle of a mesh; `false` ends the reading.
+type EachTriangle<'a> = &'a mut dyn FnMut(&[RawVertex; 3]) -> bool;
+
+/// Read a Type 4 free-form Gouraud-triangle stream, triangle by triangle.
 /// The per-vertex edge flag stitches successive triangles: flag 0 starts a
 /// fresh triangle (its two successors complete it); flags 1/2 reuse an edge
 /// of the previous triangle (§8.7.4.5.5, Table 84).
-fn decode_type4_stream(data: &[u8], p: &MeshParams, max_tris: usize) -> Vec<[RawVertex; 3]> {
+fn each_type4_triangle(data: &[u8], p: &MeshParams, max_tris: usize, each: EachTriangle<'_>) {
     let mut reader = BitReader::new(data);
-    let mut tris: Vec<[RawVertex; 3]> = Vec::new();
+    let mut read = 0;
     // Previous triangle vertices (va, vb, vc) for shared-edge flags.
     let mut prev: Option<[RawVertex; 3]> = None;
 
-    while reader.remaining() >= p.bits_per_flag as usize && tris.len() < max_tris {
+    while reader.remaining() >= p.bits_per_flag as usize && read < max_tris {
         // Table 84: only the flag's two low bits count.
         let flag = match reader.read_bits(p.bits_per_flag) {
             Some(f) => f & 0b11,
@@ -373,40 +575,42 @@ fn decode_type4_stream(data: &[u8], p: &MeshParams, max_tris: usize) -> Vec<[Raw
             reader.align_to_byte();
             [v, v2, v3]
         } else {
-            let prev_tri = match &prev {
-                Some(t) => t,
-                // A shared-edge flag with no predecessor is malformed; stop.
-                None => break,
+            // A shared-edge flag with no predecessor is malformed; stop.
+            let Some([va, vb, vc]) = prev.take() else {
+                break;
             };
             match flag {
                 // Share the (vb, vc) edge of the previous triangle.
-                1 => [prev_tri[1].clone(), prev_tri[2].clone(), v],
+                1 => [vb, vc, v],
                 // Share the (va, vc) edge of the previous triangle.
-                2 => [prev_tri[0].clone(), prev_tri[2].clone(), v],
+                2 => [va, vc, v],
                 _ => break,
             }
         };
 
-        prev = Some(tri.clone());
-        tris.push(tri);
+        read += 1;
+        if !each(&tri) {
+            break;
+        }
+        prev = Some(tri);
     }
-    tris
 }
 
 // ===========================================================================
 // Type 5 — lattice-form Gouraud triangles.
 // ===========================================================================
 
-/// Decode a Type 5 lattice-form stream (no flags) into raw triangles.
+/// Read a Type 5 lattice-form stream (no flags), triangle by triangle.
 /// Vertices are read row by row (`/VerticesPerRow` columns); each pair of
 /// adjacent rows forms a strip of two triangles per cell (§8.7.4.5.6).
-fn decode_type5_stream(data: &[u8], p: &MeshParams, max_tris: usize) -> Vec<[RawVertex; 3]> {
+fn each_type5_triangle(data: &[u8], p: &MeshParams, max_tris: usize, each: EachTriangle<'_>) {
     let vpr = p.vertices_per_row;
-    if vpr < 2 {
-        return Vec::new();
+    // Two rows are held, so one may have no more cells than are painted.
+    if vpr < 2 || vpr - 1 > max_tris / 2 {
+        return;
     }
     let mut reader = BitReader::new(data);
-    let mut tris: Vec<[RawVertex; 3]> = Vec::new();
+    let mut read = 0;
     let mut prev_row: Option<Vec<RawVertex>> = None;
 
     loop {
@@ -426,17 +630,20 @@ fn decode_type5_stream(data: &[u8], p: &MeshParams, max_tris: usize) -> Vec<[Raw
         }
         if let Some(top) = &prev_row {
             for i in 0..vpr - 1 {
-                if tris.len() + 2 > max_tris {
-                    return tris;
+                if read + 2 > max_tris {
+                    return;
                 }
+                read += 2;
                 // Two triangles per lattice cell.
-                tris.push([top[i].clone(), top[i + 1].clone(), row[i].clone()]);
-                tris.push([top[i + 1].clone(), row[i + 1].clone(), row[i].clone()]);
+                if !each(&[top[i].clone(), top[i + 1].clone(), row[i].clone()])
+                    || !each(&[top[i + 1].clone(), row[i + 1].clone(), row[i].clone()])
+                {
+                    return;
+                }
             }
         }
         prev_row = Some(row);
     }
-    tris
 }
 
 // ===========================================================================
@@ -454,12 +661,21 @@ struct Patch {
     colors: [Vec<f32>; 4],
 }
 
-/// Decode a Type 6 (Coons) or Type 7 (tensor) patch stream. Shared-edge
+/// What is done with each patch of a mesh; `false` ends the reading.
+type EachPatch<'a> = &'a mut dyn FnMut(&Patch) -> bool;
+
+/// Read a Type 6 (Coons) or Type 7 (tensor) patch stream. Shared-edge
 /// flags reuse four boundary points and two corner colours of the previous
 /// patch (§8.7.4.5.7 Table 85 / §8.7.4.5.8 Table 86).
-fn decode_patches(data: &[u8], is_tensor: bool, p: &MeshParams, max_patches: usize) -> Vec<Patch> {
+fn each_mesh_patch(
+    data: &[u8],
+    is_tensor: bool,
+    p: &MeshParams,
+    max_patches: usize,
+    each: EachPatch<'_>,
+) {
     let mut reader = BitReader::new(data);
-    let mut patches: Vec<Patch> = Vec::new();
+    let mut read = 0;
     let mut prev: Option<Patch> = None;
     let total_points = if is_tensor { 16 } else { 12 };
 
@@ -472,7 +688,7 @@ fn decode_patches(data: &[u8], is_tensor: bool, p: &MeshParams, max_patches: usi
         ))
     };
 
-    while reader.remaining() >= p.bits_per_flag as usize && patches.len() < max_patches {
+    while reader.remaining() >= p.bits_per_flag as usize && read < max_patches {
         // Table 85/86: only the flag's two low bits count.
         let flag = match reader.read_bits(p.bits_per_flag) {
             Some(f) => f & 0b11,
@@ -553,15 +769,13 @@ fn decode_patches(data: &[u8], is_tensor: bool, p: &MeshParams, max_patches: usi
             interior,
             colors,
         };
-        // Keep a copy for the next patch's shared-edge reference.
-        prev = Some(Patch {
-            boundary: patch.boundary,
-            interior: patch.interior,
-            colors: patch.colors.clone(),
-        });
-        patches.push(patch);
+        read += 1;
+        if !each(&patch) {
+            break;
+        }
+        // Kept for the edge the next patch may share.
+        prev = Some(patch);
     }
-    patches
 }
 
 /// Cubic Bézier point at parameter `t` over four control points.
@@ -648,17 +862,25 @@ enum Shade<'a> {
 /// Entries in a parametric mesh's colour table.
 const SHADE_TABLE_SIZE: usize = 256;
 
+/// The range of no value, which [`widen`] starts from.
+const NO_RANGE: (f32, f32) = (f32::INFINITY, f32::NEG_INFINITY);
+
+/// Widen `range` to the parametric value each of `vertices` carries.
+fn widen<'v>(range: &mut (f32, f32), vertices: impl Iterator<Item = &'v [f32]>) {
+    for &t in vertices
+        .filter_map(<[f32]>::first)
+        .filter(|t| t.is_finite())
+    {
+        *range = (range.0.min(t), range.1.max(t));
+    }
+}
+
 impl<'a> Shade<'a> {
-    /// Tabulate `to_rgba` over the range `ts` spans.
+    /// Tabulate `to_rgba` over `range`; a mesh without a value has none to colour.
     fn parametric(
-        ts: impl Iterator<Item = f32>,
+        (mut lo, mut hi): (f32, f32),
         to_rgba: &dyn Fn(&[f32]) -> (f32, f32, f32, f32),
     ) -> Self {
-        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for t in ts.filter(|t| t.is_finite()) {
-            lo = lo.min(t);
-            hi = hi.max(t);
-        }
         if lo > hi {
             (lo, hi) = (0.0, 0.0);
         }
@@ -703,79 +925,84 @@ impl<'a> Shade<'a> {
     }
 }
 
-/// Rasterise decoded patches by subdividing each into an adaptive N×N grid
-/// of Gouraud cells. Corner values are resolved once per patch and
+/// Rasterise a patch by subdividing it into an adaptive N×N grid of Gouraud
+/// cells. Corner values are resolved once and
 /// interpolated bilinearly across the grid.
-fn render_patches(
+fn render_patch(
     pixmap: &mut Pixmap,
-    patches: &[Patch],
+    patch: &Patch,
     is_tensor: bool,
     transform: Transform,
     clip_mask: Option<&Mask>,
+    budget: &MeshBudget,
     shade: &Shade<'_>,
 ) {
+    if !budget.take(TRIANGLE_WORK) {
+        return;
+    }
     let (w, h) = (pixmap.width() as f32, pixmap.height() as f32);
-    for patch in patches {
-        // Resolve the four corner values once.
-        let c = [
-            shade.vertex(&patch.colors[0]),
-            shade.vertex(&patch.colors[1]),
-            shade.vertex(&patch.colors[2]),
-            shade.vertex(&patch.colors[3]),
-        ];
+    // Resolve the four corner values once.
+    let c = [
+        shade.vertex(&patch.colors[0]),
+        shade.vertex(&patch.colors[1]),
+        shade.vertex(&patch.colors[2]),
+        shade.vertex(&patch.colors[3]),
+    ];
 
-        // Adaptive subdivision from the device-space size of the corners.
-        let corners = [
-            patch.boundary[0],
-            patch.boundary[3],
-            patch.boundary[6],
-            patch.boundary[9],
-        ];
-        let dev: Vec<Pt> = corners.iter().map(|&p| map_pt(transform, p)).collect();
-        let mut extent = 0.0f32;
-        for i in 0..dev.len() {
-            for j in i + 1..dev.len() {
-                let d = ((dev[i].0 - dev[j].0).powi(2) + (dev[i].1 - dev[j].1).powi(2)).sqrt();
-                extent = extent.max(d);
-            }
+    // Adaptive subdivision from the device-space size of the corners.
+    let corners = [
+        patch.boundary[0],
+        patch.boundary[3],
+        patch.boundary[6],
+        patch.boundary[9],
+    ];
+    let dev: Vec<Pt> = corners.iter().map(|&p| map_pt(transform, p)).collect();
+    let mut extent = 0.0f32;
+    for i in 0..dev.len() {
+        for j in i + 1..dev.len() {
+            let d = ((dev[i].0 - dev[j].0).powi(2) + (dev[i].1 - dev[j].1).powi(2)).sqrt();
+            extent = extent.max(d);
         }
-        // Skip patches wholly outside the canvas (cheap corner test).
-        if dev
-            .iter()
-            .all(|p| p.0 < 0.0 || p.0 > w || p.1 < 0.0 || p.1 > h)
-            && !bbox_intersects_canvas(&dev, w, h)
-        {
-            continue;
-        }
-        let n = ((extent / 16.0).ceil() as usize).clamp(1, MAX_SUBDIV);
+    }
+    // Skip patches wholly outside the canvas (cheap corner test).
+    if dev
+        .iter()
+        .all(|p| p.0 < 0.0 || p.0 > w || p.1 < 0.0 || p.1 > h)
+        && !bbox_intersects_canvas(&dev, w, h)
+    {
+        return;
+    }
+    let n = ((extent / 16.0).ceil() as usize).clamp(1, MAX_SUBDIV);
+    if !budget.take((n * n) as u64 * CELL_WORK) {
+        return;
+    }
 
-        // Precompute grid nodes: device point + bilinear RGBA per (i, j).
-        let node = |i: usize, j: usize| -> ((f32, f32), (f32, f32, f32, f32)) {
-            let s = i as f32 / n as f32;
-            let t = j as f32 / n as f32;
-            let sp = if is_tensor {
-                tensor_surface(&patch.boundary, &patch.interior, s, t)
-            } else {
-                coons_point(&patch.boundary, s, t)
-            };
-            let dp = map_pt(transform, sp);
-            // Bilinear corner-colour blend: c1@(0,0) c2@(0,1) c3@(1,1) c4@(1,0).
-            let col = bilerp_rgba(c[0], c[1], c[2], c[3], s, t);
-            (dp, col)
+    // Precompute grid nodes: device point + bilinear RGBA per (i, j).
+    let node = |i: usize, j: usize| -> ((f32, f32), (f32, f32, f32, f32)) {
+        let s = i as f32 / n as f32;
+        let t = j as f32 / n as f32;
+        let sp = if is_tensor {
+            tensor_surface(&patch.boundary, &patch.interior, s, t)
+        } else {
+            coons_point(&patch.boundary, s, t)
         };
+        let dp = map_pt(transform, sp);
+        // Bilinear corner-colour blend: c1@(0,0) c2@(0,1) c3@(1,1) c4@(1,0).
+        let col = bilerp_rgba(c[0], c[1], c[2], c[3], s, t);
+        (dp, col)
+    };
 
-        for i in 0..n {
-            for j in 0..n {
-                let (p00, c00) = node(i, j);
-                let (p10, c10) = node(i + 1, j);
-                let (p01, c01) = node(i, j + 1);
-                let (p11, c11) = node(i + 1, j + 1);
-                let tri = |a, b, c, pixmap: &mut Pixmap| {
-                    fill_gouraud_triangle_shaded(pixmap, clip_mask, a, b, c, shade)
-                };
-                tri((p00, c00), (p10, c10), (p11, c11), pixmap);
-                tri((p00, c00), (p11, c11), (p01, c01), pixmap);
-            }
+    for i in 0..n {
+        for j in 0..n {
+            let (p00, c00) = node(i, j);
+            let (p10, c10) = node(i + 1, j);
+            let (p01, c01) = node(i, j + 1);
+            let (p11, c11) = node(i + 1, j + 1);
+            let tri = |a, b, c, pixmap: &mut Pixmap| {
+                fill_gouraud_triangle_shaded(pixmap, clip_mask, budget, a, b, c, shade)
+            };
+            tri((p00, c00), (p10, c10), (p11, c11), pixmap);
+            tri((p00, c00), (p11, c11), (p01, c01), pixmap);
         }
     }
 }
@@ -815,6 +1042,7 @@ fn render_function_based(
     shading: &HashMap<String, Object>,
     transform: Transform,
     clip_mask: Option<&Mask>,
+    budget: &MeshBudget,
     to_rgba: &dyn Fn(&[f32]) -> (f32, f32, f32, f32),
 ) -> Result<()> {
     // Domain [x0 x1 y0 y1], default [0 1 0 1].
@@ -866,8 +1094,9 @@ fn render_function_based(
     }
     let n = (extent.ceil() as usize).clamp(2, MAX_TYPE1_GRID);
 
+    let nodes = (n + 1) * (n + 1);
     // Precompute the (device point, RGBA) grid.
-    let mut grid: Vec<((f32, f32), (f32, f32, f32, f32))> = Vec::with_capacity((n + 1) * (n + 1));
+    let mut grid: Vec<((f32, f32), (f32, f32, f32, f32))> = Vec::with_capacity(nodes);
     for i in 0..=n {
         for j in 0..=n {
             let u = dx0 + (dx1 - dx0) * (i as f32 / n as f32);
@@ -878,14 +1107,17 @@ fn render_function_based(
         }
     }
     let at = |i: usize, j: usize| grid[i * (n + 1) + j];
+    if budget.is_spent() {
+        return Ok(());
+    }
     for i in 0..n {
         for j in 0..n {
             let a = at(i, j);
             let b = at(i + 1, j);
             let c = at(i + 1, j + 1);
             let d = at(i, j + 1);
-            fill_gouraud_triangle(pixmap, clip_mask, a, b, c);
-            fill_gouraud_triangle(pixmap, clip_mask, a, c, d);
+            fill_gouraud_triangle(pixmap, clip_mask, budget, a, b, c);
+            fill_gouraud_triangle(pixmap, clip_mask, budget, a, c, d);
         }
     }
     Ok(())
@@ -895,22 +1127,20 @@ fn render_function_based(
 // Rasterisation.
 // ===========================================================================
 
-/// Resolve each raw triangle's per-vertex colour and rasterise it with
+/// Resolve a raw triangle's per-vertex colour and rasterise it with
 /// barycentric colour interpolation.
-fn rasterize_raw_triangles(
+fn rasterize_raw_triangle(
     pixmap: &mut Pixmap,
-    tris: &[[RawVertex; 3]],
+    tri: &[RawVertex; 3],
     transform: Transform,
     clip_mask: Option<&Mask>,
+    budget: &MeshBudget,
     shade: &Shade<'_>,
 ) {
-    for tri in tris {
-        let mut verts = [((0.0f32, 0.0f32), (0.0f32, 0.0f32, 0.0f32, 0.0f32)); 3];
-        for (k, rv) in tri.iter().enumerate() {
-            verts[k] = (map_pt(transform, (rv.x, rv.y)), shade.vertex(&rv.comps));
-        }
-        fill_gouraud_triangle_shaded(pixmap, clip_mask, verts[0], verts[1], verts[2], shade);
-    }
+    let [a, b, c] = tri
+        .each_ref()
+        .map(|v| (map_pt(transform, (v.x, v.y)), shade.vertex(&v.comps)));
+    fill_gouraud_triangle_shaded(pixmap, clip_mask, budget, a, b, c, shade);
 }
 
 /// Map a shading-space point through the shading→device transform.
@@ -942,12 +1172,13 @@ type ColoredVertex = ((f32, f32), (f32, f32, f32, f32));
 fn fill_gouraud_triangle(
     pixmap: &mut Pixmap,
     clip_mask: Option<&Mask>,
+    budget: &MeshBudget,
     v0: ColoredVertex,
     v1: ColoredVertex,
     v2: ColoredVertex,
 ) {
     let identity = |_: &[f32]| (0.0, 0.0, 0.0, 0.0);
-    fill_gouraud_triangle_shaded(pixmap, clip_mask, v0, v1, v2, &Shade::Colour(&identity));
+    fill_gouraud_triangle_shaded(pixmap, clip_mask, budget, v0, v1, v2, &Shade::Colour(&identity));
 }
 
 /// [`fill_gouraud_triangle`] with each pixel's interpolated value passed
@@ -955,6 +1186,7 @@ fn fill_gouraud_triangle(
 fn fill_gouraud_triangle_shaded(
     pixmap: &mut Pixmap,
     clip_mask: Option<&Mask>,
+    budget: &MeshBudget,
     v0: ColoredVertex,
     v1: ColoredVertex,
     v2: ColoredVertex,
@@ -962,12 +1194,21 @@ fn fill_gouraud_triangle_shaded(
 ) {
     let width = pixmap.width() as i32;
     let height = pixmap.height() as i32;
-    if width == 0 || height == 0 {
+    // Its corners were worked out whether it paints anything or not.
+    if width == 0 || height == 0 || !budget.take(TRIANGLE_WORK) {
         return;
     }
     let (p0, c0) = v0;
     let (p1, c1) = v1;
     let (p2, c2) = v2;
+
+    // A corner that is nowhere encloses no area.
+    if [p0, p1, p2]
+        .iter()
+        .any(|p| !(p.0.is_finite() && p.1.is_finite()))
+    {
+        return;
+    }
 
     // Device-space bounding box, clamped to the canvas.
     let minx = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
@@ -984,19 +1225,26 @@ fn fill_gouraud_triangle_shaded(
         return;
     }
     let inv_denom = 1.0 / denom;
-
     let mask_data = clip_mask.map(|m| m.data());
     let dest = pixmap.data_mut();
 
+    let painted = painted_corners([p0, p1, p2]);
     for py in miny..maxy {
-        for px in minx..maxx {
+        let (from, to) = row_of_triangle(&painted, py, (minx, maxx));
+        if !budget.take(PIXEL_WORK * u64::try_from(to - from).unwrap_or(0) + 1) {
+            return;
+        }
+        for px in from..to {
             let fx = px as f32 + 0.5;
             let fy = py as f32 + 0.5;
             let w0 = ((p1.1 - p2.1) * (fx - p2.0) + (p2.0 - p1.0) * (fy - p2.1)) * inv_denom;
             let w1 = ((p2.1 - p0.1) * (fx - p2.0) + (p0.0 - p2.0) * (fy - p2.1)) * inv_denom;
             let w2 = 1.0 - w0 - w1;
-            // Small epsilon so shared edges between adjacent triangles fill.
-            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+            // Small epsilon so shared edges between adjacent triangles fill. A
+            // weight that is no number, from corners too far apart for an f32,
+            // is not inside.
+            let is_inside = [w0, w1, w2].iter().all(|&w| w >= -EDGE_TOLERANCE);
+            if !is_inside {
                 continue;
             }
 
@@ -1023,6 +1271,53 @@ fn fill_gouraud_triangle_shaded(
     }
 }
 
+/// How far outside a triangle, in its barycentric weights, a pixel is still
+/// painted, so that the edges two triangles share are filled.
+const EDGE_TOLERANCE: f32 = 1e-4;
+
+/// The corners of the area a triangle paints: its own, moved out by
+/// [`EDGE_TOLERANCE`].
+fn painted_corners([p0, p1, p2]: [(f32, f32); 3]) -> [(f64, f64); 3] {
+    let out = 1.01 * f64::from(EDGE_TOLERANCE);
+    let moved = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| {
+        let side = |p: f32, q: f32, r: f32| {
+            let (p, q, r) = (f64::from(p), f64::from(q), f64::from(r));
+            p + out * (2.0 * p - q - r)
+        };
+        (side(p.0, q.0, r.0), side(p.1, q.1, r.1))
+    };
+    [moved(p0, p1, p2), moved(p1, p2, p0), moved(p2, p0, p1)]
+}
+
+/// The pixels `from..to` of row `py`, within `reach`, that hold all those a
+/// triangle with the painted `corners` has there. Each is still tested.
+fn row_of_triangle(corners: &[(f64, f64); 3], py: i32, reach: (i32, i32)) -> (i32, i32) {
+    let centre = f64::from(py) + 0.5;
+    let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut furthest = 0.0f64;
+    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+        let ((ax, ay), (bx, by)) = (corners[a], corners[b]);
+        furthest = furthest.max(ax.abs()).max(ay.abs());
+        // The part of the edge within a pixel of the row's centres.
+        let (low, high) = (ay.min(by).max(centre - 1.0), ay.max(by).min(centre + 1.0));
+        if low > high {
+            continue;
+        }
+        for y in [low, high] {
+            let along = if by == ay { 0.0 } else { (y - ay) / (by - ay) };
+            let x = ax + (bx - ax) * along;
+            (left, right) = (left.min(x), right.max(x));
+        }
+        if by == ay {
+            (left, right) = (left.min(bx), right.max(bx));
+        }
+    }
+    // The test is made in f32, whose steps are coarse far from the page.
+    let slack = 1.0 + 1e-5 * furthest;
+    let within = |x: f64| x.clamp(f64::from(reach.0), f64::from(reach.1)) as i32;
+    (within((left - slack).floor()), within((right + slack).ceil()))
+}
+
 /// Source-over blend of a straight-alpha colour into a premultiplied RGBA8
 /// destination pixel.
 #[inline]
@@ -1031,6 +1326,11 @@ fn blend_premul(dest: &mut [u8], off: usize, r: f32, g: f32, b: f32, a: f32) {
         return;
     }
     let a = a.clamp(0.0, 1.0);
+    if a == 1.0 {
+        let level = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        dest[off..off + 4].copy_from_slice(&[level(r), level(g), level(b), 255]);
+        return;
+    }
     let sr = r.clamp(0.0, 1.0) * a;
     let sg = g.clamp(0.0, 1.0) * a;
     let sb = b.clamp(0.0, 1.0) * a;

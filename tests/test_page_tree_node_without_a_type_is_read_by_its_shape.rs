@@ -84,3 +84,29 @@ fn test_the_page_renders_at_the_letter_default() {
     let p = img.get_pixel(30, 792 - 30);
     assert!(p[2] > 200 && p[0] < 50, "the blue square is painted: {:?}", p);
 }
+
+/// A stream that says nothing of its kind and has `/Kids` holds one slot of the tree, in
+/// the count and in the pages that can be opened: each walk takes it for the same.
+#[test]
+fn test_an_untyped_stream_with_kids_holds_one_slot_in_every_walk() {
+    let page = |width: u32| format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} 9] >>");
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] >>".to_string(),
+        "<< /Kids [5 0 R 6 0 R] /Length 0 >>\nstream\n\nendstream".to_string(),
+        page(40),
+        page(50),
+        page(60),
+    ];
+    for (number, object) in (1..).zip(objects) {
+        pdf.extend_from_slice(format!("{number} 0 obj\n{object}\nendobj\n").as_bytes());
+    }
+    pdf.extend_from_slice(b"trailer\n<< /Size 7 /Root 1 0 R >>\n%%EOF\n");
+    let doc = PdfDocument::from_bytes(pdf.clone()).expect("open");
+    assert_eq!(doc.page_count().expect("count"), 2);
+    let second = doc.get_page_media_box(1).expect("the page after it");
+    assert_eq!(second, (0.0, 0.0, 40.0, 9.0));
+    let editor = pdf_oxide::editor::DocumentEditor::from_bytes(pdf).expect("editor");
+    assert_eq!(editor.current_page_count(), 2);
+}

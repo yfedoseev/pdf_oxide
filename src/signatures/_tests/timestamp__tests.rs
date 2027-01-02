@@ -139,3 +139,53 @@ fn hash_algorithm_variants_match_ffi_enum() {
     assert_eq!(HashAlgorithm::Sha512 as i32, 4);
     assert_eq!(HashAlgorithm::Unknown as i32, 0);
 }
+
+/// What a time-stamping authority signs is a TSTInfo and not a document made of the same
+/// bytes: its token is no signature of one (RFC 5652 §11.1).
+#[test]
+fn test_a_time_stamp_token_is_no_signature_of_a_document() {
+    use crate::signatures::{verify_signer_detached, SignerVerify};
+    let content = tst_info(ImprintHash::Sha256, b"abc");
+    let as_token = token(ImprintHash::Sha256, OID_CT_TSTINFO, b"abc");
+    let as_data = token(ImprintHash::Sha256, OID_DATA, b"abc");
+    let verify = crate::signatures::cms_verify::verify_time_stamp;
+    assert_eq!(
+        [
+            verify_signer_detached(&as_data, &content).expect("data"),
+            verify_signer_detached(&as_token, &content).expect("token"),
+            verify(&as_token, &content).expect("token"),
+            verify(&as_data, &content).expect("data"),
+        ],
+        [
+            SignerVerify::Valid,
+            SignerVerify::Invalid,
+            SignerVerify::Valid,
+            SignerVerify::Invalid,
+        ]
+    );
+}
+
+/// A token is read only if the name of its authority has as many attributes as a name has
+/// use for.
+#[test]
+fn test_a_tsa_name_of_very_many_attributes_is_refused() {
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(content.len()).expect("short").to_be_bytes();
+        [&[tag, 0x84][..], &length, content].concat()
+    }
+    let with_name_of = |attributes: usize| {
+        // SET { SEQUENCE { commonName, PrintableString } }
+        let attribute = tlv(0x31, &tlv(0x30, &hex!("0603550403130141")));
+        let name = tlv(0xA4, &tlv(0x30, &attribute.repeat(attributes)));
+        let info = tst_info(ImprintHash::Sha256, b"abc");
+        // Its own header is two bytes: the content is under 128 bytes long.
+        assert_eq!(usize::from(info[1]), info.len() - 2);
+        let content = [&info[2..], &tlv(0xA0, &name)].concat();
+        Timestamp::from_der(&tlv(0x30, &content)).map(|_| ())
+    };
+    assert!(with_name_of(256).is_ok());
+    assert_eq!(
+        with_name_of(257).unwrap_err().to_string(),
+        "Invalid PDF: the TSA name of a timestamp has more than 256 attributes"
+    );
+}

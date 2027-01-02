@@ -411,6 +411,16 @@ impl CertificateEncryptionHandler {
         self.encrypt_metadata
     }
 
+    fn write_handler(&self) -> crate::Result<super::write_handler::EncryptionWriteHandler> {
+        self.algorithm
+            .ensure_allowed(crate::crypto::AlgorithmUse::Write)?;
+        Ok(super::write_handler::EncryptionWriteHandler::from_key(
+            self.file_key.clone(),
+            self.algorithm,
+            self.encrypt_metadata,
+        ))
+    }
+
     /// Encrypt a string with object-specific key derivation.
     ///
     /// Uses the same mechanism as password-based encryption.
@@ -420,14 +430,7 @@ impl CertificateEncryptionHandler {
         obj_num: u32,
         gen_num: u16,
     ) -> crate::Result<Vec<u8>> {
-        use super::write_handler::EncryptionWriteHandler;
-
-        let handler = EncryptionWriteHandler::from_key(
-            self.file_key.clone(),
-            self.algorithm,
-            self.encrypt_metadata,
-        );
-        handler.encrypt_string(data, obj_num, gen_num)
+        self.write_handler()?.encrypt_string(data, obj_num, gen_num)
     }
 
     /// Encrypt a stream with object-specific key derivation.
@@ -437,14 +440,7 @@ impl CertificateEncryptionHandler {
         obj_num: u32,
         gen_num: u16,
     ) -> crate::Result<Vec<u8>> {
-        use super::write_handler::EncryptionWriteHandler;
-
-        let handler = EncryptionWriteHandler::from_key(
-            self.file_key.clone(),
-            self.algorithm,
-            self.encrypt_metadata,
-        );
-        handler.encrypt_stream(data, obj_num, gen_num)
+        self.write_handler()?.encrypt_stream(data, obj_num, gen_num)
     }
 }
 
@@ -550,7 +546,13 @@ fn derive_file_key(
     encrypt_metadata: bool,
     key_len: usize,
 ) -> Result<Vec<u8>> {
-    Ok(super::pubsec::file_key(seed, recipients, encrypt_metadata, key_len))
+    super::pubsec::file_key(
+        seed,
+        recipients,
+        encrypt_metadata,
+        key_len,
+        crate::crypto::AlgorithmUse::Write,
+    )
 }
 
 #[cfg(not(feature = "signatures"))]

@@ -77,3 +77,44 @@ fn pure_and_deterministic() {
     assert_eq!(slugify_title("Record"), "Record");
     assert_eq!(slugify_title("Record"), "Record");
 }
+
+/// Windows takes a name for a device by what stands before its first dot.
+#[test]
+fn test_a_device_name_with_a_dot_is_not_used() {
+    let titles = [
+        ("NUL.1", "_NUL.1"),
+        ("Con.-Law", "_Con.-Law"),
+        ("lpt\u{b9}", "_lpt\u{b9}"),
+        ("CONOUT$", "_CONOUT$"),
+        ("Console.1", "Console.1"),
+        ("1.NUL", "1.NUL"),
+    ];
+    for (title, slug) in titles {
+        assert_eq!(slugify_title(title), slug);
+        assert_eq!(safe_attachment_name(title), slug);
+    }
+    assert_eq!(safe_attachment_name("NUL .txt"), "_NUL .txt");
+}
+
+/// Nor does cutting a title to its length leave one, or a dot at the end.
+#[test]
+fn test_a_cut_title_is_still_a_safe_name() {
+    assert_eq!(slugify_title_with("NULL", 3), "_UL");
+    assert_eq!(slugify_title_with("ab.c", 3), "ab");
+}
+
+/// No name ends with a dot, which would be lost on Windows, whatever stands before it;
+/// and none is made of dots alone.
+#[test]
+fn test_a_name_ends_with_no_dot_or_dash() {
+    for (title, slug) in [
+        ("a-.", "a"),
+        ("a.-.-", "a"),
+        ("a . - .", "a"),
+        ("-.-a", ".-a"),
+    ] {
+        assert_eq!(slugify_title(title), slug, "{title}");
+    }
+    assert_eq!(slugify_title(".-."), slugify_title(""));
+    assert_eq!(slugify_title("..-"), slugify_title(""));
+}

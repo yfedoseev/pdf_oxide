@@ -15,11 +15,15 @@ use std::path::{Path, PathBuf};
 /// On Unix only the owner reads the temporary while it is written. It then
 /// takes the mode of the file it replaces, or the one the umask gives a new
 /// file. A destination that is a symbolic link is itself replaced by the
-/// file; what it points to is left as it was, and gives the mode.
+/// file; what it points to is left as it was, and gives the mode. What is no
+/// file to replace, a device or a pipe, is written to once all is there.
 pub(crate) fn write_through_temporary(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
 ) -> Result<()> {
+    if std::fs::metadata(path).is_ok_and(|at| !at.is_file() && !at.is_dir()) {
+        return write_to_device(path, write);
+    }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let (tmp, file) = create_unguessable(dir, 0o600)?;
 
@@ -48,6 +52,32 @@ pub(crate) fn write_through_temporary(
         let _ = std::fs::remove_file(&tmp);
         Error::Io(e)
     })
+}
+
+/// Write what `write` writes to the device or the pipe at `path`. Neither has a position to
+/// ask for or to go back to, so a file is written first.
+fn write_to_device(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
+    let (tmp, file) = create_unguessable(&std::env::temp_dir(), 0o600)?;
+    let written = (|| {
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        std::io::Write::flush(&mut writer)?;
+        let mut device = OpenOptions::new().write(true).open(path)?;
+        // What was a device when it was looked at may be a link to a file by now.
+        if device.metadata()?.is_file() {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "{} was replaced by a file while it was written",
+                path.display()
+            ))));
+        }
+        std::io::copy(&mut File::open(&tmp)?, &mut device)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    written
 }
 
 /// Create a file in `dir` under a name nobody can plant a file or a link at

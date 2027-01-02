@@ -34,9 +34,10 @@
     clippy::cast_possible_wrap
 )]
 use crate::error::{Error, Result};
-use crate::object::Object;
+use crate::object::{Object, ObjectRef};
 use crate::parser::parse_object;
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 /// Parse an object stream and extract all objects.
 ///
@@ -113,6 +114,28 @@ pub(crate) struct DecodedObjectStream {
     spans: Vec<(u32, usize, usize)>,
     /// For each object number, its positions in `spans`, in order.
     by_number: HashMap<u32, Vec<usize>>,
+    /// For each of the `spans`, the place of its pair in the stream: the index that the
+    /// cross-reference entry of the object gives (§7.5.8.3, Table 18).
+    indices: Vec<usize>,
+}
+
+/// `stream` with its `/N` and `/First` in place where they are written as references,
+/// which any value may be (§7.3.10). `number` reads one; what it cannot read is left.
+pub(crate) fn with_numbers_in_place(
+    stream: &Object,
+    mut number: impl FnMut(ObjectRef) -> Option<i64>,
+) -> Cow<'_, Object> {
+    let mut stream = Cow::Borrowed(stream);
+    for key in ["N", "First"] {
+        let stated = stream.as_dict().and_then(|dict| dict.get(key));
+        let Some(value) = stated.and_then(Object::as_reference).and_then(&mut number) else {
+            continue;
+        };
+        if let Object::Stream { dict, .. } = stream.to_mut() {
+            dict.insert(key.to_string(), Object::Integer(value));
+        }
+    }
+    stream
 }
 
 /// Decode an object stream and read its pairs section (ISO 32000-1 §7.5.7).
@@ -201,7 +224,8 @@ pub(crate) fn decode_object_stream(
     let mut seen = std::collections::HashSet::new();
     let mut spans = Vec::with_capacity(pairs.len());
     let mut by_number: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (obj_num, offset_in_data) in pairs {
+    let mut indices = Vec::with_capacity(pairs.len());
+    for (index, (obj_num, offset_in_data)) in pairs.into_iter().enumerate() {
         // The offset is relative to the start of the objects section.
         if offset_in_data >= objects_len {
             log::warn!(
@@ -222,6 +246,7 @@ pub(crate) fn decode_object_stream(
             .unwrap_or(objects_len)
             .min(objects_len);
         by_number.entry(obj_num).or_default().push(spans.len());
+        indices.push(index);
         spans.push((obj_num, offset_in_data, end));
     }
     Ok(DecodedObjectStream {
@@ -229,6 +254,7 @@ pub(crate) fn decode_object_stream(
         first,
         spans,
         by_number,
+        indices,
     })
 }
 
@@ -242,27 +268,55 @@ impl DecodedObjectStream {
     pub(crate) fn heap_bytes(&self) -> usize {
         self.data.capacity()
             + self.spans.capacity() * std::mem::size_of::<(u32, usize, usize)>()
+            + self.indices.capacity() * std::mem::size_of::<usize>()
             + self.by_number.len() * (std::mem::size_of::<(u32, Vec<usize>)>() + 16)
+    }
+
+    /// Whether some object of the stream can be read.
+    pub(crate) fn holds_an_object(&self) -> bool {
+        self.spans
+            .iter()
+            .any(|&(obj_num, start, end)| self.parse_span(obj_num, start, end).is_some())
+    }
+
+    /// Every object the stream holds, by number, each as [`Self::parse_member`] gives it
+    /// with the index that `index_of` has for its number; and the numbers of those that an
+    /// entry of a dictionary was left out of, as it could not be read.
+    pub(crate) fn parse_all_by(
+        &self,
+        index_of: impl Fn(u32) -> Option<u16>,
+    ) -> (HashMap<u32, Object>, HashSet<u32>) {
+        let mut partly_read = HashSet::new();
+        let numbers = self.by_number.keys().copied();
+        let objects = numbers.filter_map(|number| {
+            let (object, is_partly_read) = crate::parser::noting_dropped_entries(|| {
+                self.parse_member(number, index_of(number))
+            });
+            if is_partly_read {
+                partly_read.insert(number);
+            }
+            Some((number, object?))
+        });
+        (objects.collect(), partly_read)
     }
 
     /// Every object the stream holds, by number: a number read twice keeps
     /// the later of its objects that parses.
     pub(crate) fn parse_all(&self) -> HashMap<u32, Object> {
-        let mut result = HashMap::new();
-        for &(obj_num, start, end) in &self.spans {
-            if let Some(obj) = self.parse_span(obj_num, start, end) {
-                result.insert(obj_num, obj);
-            }
-        }
-        result
+        self.parse_all_by(|_| None).0
     }
 
-    /// The object numbered `target`, as [`Self::parse_all`] gives it: the
-    /// last of its pairs that parses. Only that object's bytes are parsed.
-    pub(crate) fn parse_member(&self, target: u32) -> Option<Object> {
+    /// The object numbered `target`. Where several pairs have that number, it is the one
+    /// at `index`, which the cross-reference entry names, or else the last that parses.
+    /// Only the bytes of such an object are parsed.
+    pub(crate) fn parse_member(&self, target: u32, index: Option<u16>) -> Option<Object> {
         let positions = self.by_number.get(&target)?;
-        positions.iter().rev().find_map(|&i| {
-            let (obj_num, start, end) = self.spans[i];
+        let named = index.map(usize::from);
+        let named = positions
+            .iter()
+            .filter(|&&at| Some(self.indices[at]) == named);
+        named.chain(positions.iter().rev()).find_map(|&at| {
+            let (obj_num, start, end) = self.spans[at];
             self.parse_span(obj_num, start, end)
         })
     }
@@ -272,7 +326,8 @@ impl DecodedObjectStream {
         match parse_object(obj_data) {
             Ok((_remaining, obj)) => Some(obj),
             Err(e) => {
-                log::warn!("Failed to parse object {obj_num} from stream at offset {start}: {e:?}");
+                let why = crate::parser::describe_nom_error(&e);
+                log::warn!("Failed to parse object {obj_num} from stream at offset {start}: {why}");
                 None
             },
         }

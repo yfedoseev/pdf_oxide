@@ -174,8 +174,13 @@ fn parse_number(input: &[u8]) -> IResult<&[u8], Token<'_>> {
     // The number is read from its bytes: an optional sign, digits, and an
     // optional point with digits after it (the shape the spec gives, with the
     // tolerant forms `.5`, `5.` and a bare sign).
-    let sign_len = usize::from(matches!(input.first(), Some(b'+' | b'-')));
-    let negative = input.first() == Some(&b'-');
+    // Of several signs the last counts: `--5` is one number, and read as two
+    // it would shift the operands of its operator.
+    let sign_len = input
+        .iter()
+        .take_while(|b| matches!(b, b'+' | b'-'))
+        .count();
+    let negative = sign_len > 0 && input[sign_len - 1] == b'-';
     let digits_from = |at: usize| {
         input[at..]
             .iter()
@@ -196,7 +201,7 @@ fn parse_number(input: &[u8]) -> IResult<&[u8], Token<'_>> {
 
     // Must have either an integer part or a point.
     if int_len == 0 && !has_point {
-        if sign_len == 1 {
+        if sign_len > 0 {
             // Bare sign (e.g., `-` or `+`) without digits — treat as integer 0.
             // This occurs in malformed TJ arrays like `(v)-(e)` where `-` is a bare offset.
             return Ok((rest, Token::Integer(0)));

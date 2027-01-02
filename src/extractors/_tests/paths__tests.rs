@@ -593,3 +593,63 @@ fn test_collapsed_curves_match_rule_and_box_predicates() {
         .iter()
         .any(|op| matches!(op, PathOperation::CurveTo(..))));
 }
+
+/// A path holds the name of its layer: a long one is cut, and past a bound the paths of a
+/// page have none, which is said once.
+#[test]
+fn test_the_names_of_layers_take_a_bounded_size() {
+    crate::extractors::warnings::drain_global_warnings();
+    let mut ext = PathExtractor::new();
+    ext.set_stroke_color(Color::black());
+    let line = |ext: &mut PathExtractor| {
+        ext.move_to(0.0, 0.0);
+        ext.line_to(10.0, 0.0);
+        ext.stroke();
+    };
+    ext.push_oc_layer(Some("L".repeat(1_000_000)));
+    line(&mut ext);
+    ext.layer_bytes_left = 4096 + 10;
+    line(&mut ext);
+    line(&mut ext);
+    line(&mut ext);
+    ext.push_oc_layer(Some("B".to_string()));
+    line(&mut ext);
+    let paths = ext.finish();
+    let layers: Vec<_> = paths.iter().map(|path| path.layer.as_deref()).collect();
+    let cut = "L".repeat(4096);
+    assert_eq!(layers, [Some(&*cut), Some(&*cut), None, None, None]);
+    let warnings = crate::extractors::warnings::drain_global_warnings();
+    let messages: Vec<_> = warnings.into_iter().map(|w| w.message).collect();
+    assert_eq!(
+        messages,
+        [
+            "the names of the layers that the paths of the page are on take more than 67108864 \
+          bytes; the other paths are listed without the name"
+        ]
+    );
+}
+
+/// A form gives back the state its caller had: the `q`s it leaves open are closed, and
+/// its surplus `Q`s reach no state of the caller (§8.4.2, §8.10.1).
+#[test]
+fn test_a_form_gives_back_the_states_of_its_caller() {
+    let mut states = PathGraphicsStateStack::new();
+    states.current_mut().line_width = 2.0;
+    states.save();
+    states.current_mut().line_width = 3.0;
+    for _ in 0..3 {
+        let before = states.enter_form();
+        states.current_mut().line_width = 4.0;
+        for _ in 0..5 {
+            states.save();
+        }
+        states.leave_form(before);
+        assert_eq!((states.stack.len(), states.current().line_width), (2, 3.0));
+        let before = states.enter_form();
+        assert_eq!([states.restore(), states.restore()], [false, false]);
+        states.leave_form(before);
+        assert_eq!((states.stack.len(), states.current().line_width), (2, 3.0));
+    }
+    assert_eq!([states.restore(), states.restore()], [true, false]);
+    assert_eq!((states.stack.len(), states.current().line_width), (1, 2.0));
+}

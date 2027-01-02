@@ -34,6 +34,9 @@ pub enum HashAlgorithm {
     Unknown = 0,
 }
 
+/// How many attributes the name of a TSA may have; names have about ten.
+const MAX_TSA_NAME_ATTRIBUTES: usize = 256;
+
 /// Parsed RFC 3161 timestamp. Backed by the original DER bytes so
 /// callers can still retrieve them for verification / re-embedding.
 #[derive(Debug)]
@@ -55,12 +58,25 @@ impl Timestamp {
         let token = token_bytes.as_slice();
 
         if let Some(tst) = decode_cms_wrapped(token) {
-            return Ok(Self { token_bytes, tst });
+            return Self::new(token_bytes, tst);
         }
 
         let tst = TstInfo::from_der(token).map_err(|e| {
             Error::InvalidPdf(format!("not a valid TimeStampToken or TSTInfo: {e}"))
         })?;
+        Self::new(token_bytes, tst)
+    }
+
+    /// Refuses a token whose TSA name has more attributes than a name has use
+    /// for: each is looked up among all known ones when the name is written.
+    fn new(token_bytes: Vec<u8>, tst: TstInfo) -> Result<Self> {
+        if let Some(GeneralName::DirectoryName(name)) = &tst.tsa {
+            if name.iter().nth(MAX_TSA_NAME_ATTRIBUTES).is_some() {
+                return Err(Error::InvalidPdf(format!(
+                    "the TSA name of a timestamp has more than {MAX_TSA_NAME_ATTRIBUTES} attributes"
+                )));
+            }
+        }
         Ok(Self { token_bytes, tst })
     }
 
@@ -141,7 +157,7 @@ impl Timestamp {
     /// Cryptographically verify this TimeStampToken.
     ///
     /// Parses the outer CMS SignedData, extracts the encapsulated TSTInfo
-    /// bytes, then calls [`super::cms_verify::verify_signer_detached`] — the same
+    /// bytes, then calls [`super::cms_verify::verify_time_stamp`] — the same
     /// path used for PDF signatures, covering RSA-PKCS#1 v1.5, RSA-PSS,
     /// and ECDSA P-256/P-384.
     ///
@@ -182,7 +198,7 @@ impl Timestamp {
         // the TSA hashed when building its messageDigest signed attribute.
         let tst_bytes = econtent.value().to_vec();
 
-        match super::cms_verify::verify_signer_detached(&self.token_bytes, &tst_bytes) {
+        match super::cms_verify::verify_time_stamp(&self.token_bytes, &tst_bytes) {
             Ok(super::cms_verify::SignerVerify::Valid) if signed_by_a_tsa(&sd) => Ok(true),
             Ok(super::cms_verify::SignerVerify::Valid) => Err(Error::InvalidPdf(
                 "timestamp token is signed with a certificate that is not for time stamping".into(),

@@ -1,4 +1,4 @@
-use super::{deep_size, ResolveScope};
+use super::ResolveScope;
 
 /// The allowance the amplification tests run under.
 const TEST_BUDGET: usize = 512 * 1024;
@@ -212,7 +212,7 @@ fn test_references_to_a_large_string_or_nested_array_are_charged_by_their_size()
         .iter()
         .flat_map(|k| resolved[*k].as_array().unwrap())
         .filter(|e| !matches!(e, Object::Reference(_)))
-        .map(deep_size)
+        .map(Object::deep_size)
         .sum();
     assert!(pulled_in <= TEST_BUDGET, "{pulled_in} bytes pulled in through references");
     assert!(
@@ -251,10 +251,10 @@ fn test_budget_exhaustion_over_border_style_entries_is_deterministic() {
     let doc = document_from(&[(4, &array), (5, &array)]);
     let reference = |n| Object::Reference(crate::object::ObjectRef::new(n, 0));
     assert!(
-        deep_size(
-            &doc.load_object(crate::object::ObjectRef::new(4, 0))
-                .unwrap()
-        ) < TEST_BUDGET
+        doc.load_object(crate::object::ObjectRef::new(4, 0))
+            .unwrap()
+            .deep_size()
+            < TEST_BUDGET
     );
     for run in 0..20 {
         // A fresh map every time: its iteration order differs between them.
@@ -355,7 +355,7 @@ fn test_references_to_a_huge_name_or_large_keys_are_charged_by_their_size() {
         .iter()
         .flat_map(|k| resolved[*k].as_array().unwrap())
         .filter(|e| !matches!(e, Object::Reference(_)))
-        .map(deep_size)
+        .map(Object::deep_size)
         .sum();
     assert!(pulled_in <= TEST_BUDGET, "{pulled_in} bytes pulled in");
     assert!(

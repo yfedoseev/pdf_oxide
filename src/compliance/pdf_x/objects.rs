@@ -14,18 +14,15 @@ use std::collections::{HashMap, HashSet};
 
 use super::types::{PdfXLevel, XComplianceError, XErrorCode, XValidationResult};
 use crate::compliance::object_rules;
-use crate::compliance::resources::{resolve_dict, ResourceWalk, SharedDict};
-use crate::document::PdfDocument;
+use crate::compliance::resources::{resolve_dict, ListsSeen, ResourceWalk, SharedDict};
+use crate::document::{PdfDocument, Resolved};
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
 
 type Dict = HashMap<String, Object>;
 
-fn resolve(doc: &PdfDocument, obj: &Object) -> Option<Object> {
-    match obj {
-        Object::Reference(r) => doc.load_object(*r).ok(),
-        other => Some(other.clone()),
-    }
+fn resolve<'a>(doc: &PdfDocument, obj: &'a Object) -> Option<Resolved<'a>> {
+    doc.resolve_shared(obj).ok()
 }
 
 fn unreadable(result: &mut XValidationResult, place: &str, what: &str) {
@@ -116,7 +113,8 @@ fn check_xobjects(
                         ),
                     ));
                 }
-                let bbox_ok = match x.dict.get("BBox").and_then(|b| resolve(document, b)) {
+                let bbox = x.dict.get("BBox").and_then(|b| resolve(document, b));
+                let bbox_ok = match bbox.as_deref() {
                     Some(Object::Array(b)) => {
                         b.len() == 4
                             && b.iter()
@@ -281,11 +279,14 @@ fn devicen_spaces(
     if depth > 8 {
         return;
     }
-    let Some(Object::Array(parts)) = resolve(document, space) else {
+    let Some(space) = resolve(document, space) else {
+        return;
+    };
+    let Object::Array(parts) = &*space else {
         return;
     };
     match parts.first().and_then(Object::as_name) {
-        Some("DeviceN") => out.push(parts),
+        Some("DeviceN") => out.push(parts.clone()),
         Some("Indexed") | Some("Pattern") => {
             if let Some(base) = parts.get(1) {
                 devicen_spaces(document, base, out, depth + 1);
@@ -299,7 +300,8 @@ fn devicen_problem(document: &PdfDocument, parts: &[Object]) -> Option<String> {
     if parts.len() < 4 {
         return Some("has fewer than its names, alternate space and tint transform".to_string());
     }
-    let Some(Object::Array(names)) = resolve(document, &parts[1]) else {
+    let names = resolve(document, &parts[1]);
+    let Some(Object::Array(names)) = names.as_deref() else {
         return Some("has no array of colorant names".to_string());
     };
     let names: Vec<&str> = names.iter().filter_map(Object::as_name).collect();
@@ -317,7 +319,7 @@ fn devicen_problem(document: &PdfDocument, parts: &[Object]) -> Option<String> {
         return Some(format!("names colorant /{dup} twice"));
     }
     if !matches!(
-        resolve(document, &parts[3]),
+        resolve(document, &parts[3]).as_deref(),
         Some(Object::Dictionary(_) | Object::Stream { .. })
     ) {
         return Some("has no tint transform function".to_string());
@@ -331,11 +333,16 @@ fn devicen_problem(document: &PdfDocument, parts: &[Object]) -> Option<String> {
                 .unwrap_or_default();
             let process = attrs
                 .get("Process")
-                .and_then(|p| resolve_dict(document, p))
-                .and_then(|p| p.get("Components").and_then(|c| resolve(document, c)))
-                .and_then(|c| c.as_array().cloned())
-                .unwrap_or_default();
-            let process: HashSet<&str> = process.iter().filter_map(Object::as_name).collect();
+                .and_then(|p| resolve(document, p))
+                .and_then(|p| p.into_entry("Components"))
+                .and_then(|c| Some(document.resolve_shared(&c).ok()?.into_shared()));
+            let process: HashSet<&str> = process
+                .as_ref()
+                .and_then(|c| c.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(Object::as_name)
+                .collect();
             if let Some(spot) = names
                 .iter()
                 .find(|n| **n != "None" && !process.contains(**n) && !colorants.contains_key(**n))
@@ -399,13 +406,23 @@ fn codes_by_font(
     walk: &ResourceWalk,
 ) -> HashMap<ObjectRef, HashSet<Vec<u8>>> {
     let mut out: HashMap<ObjectRef, HashSet<Vec<u8>>> = HashMap::new();
+    let mut read = ListsSeen::default();
     for scope in &walk.scopes {
+        // Pages with the same content and the same fonts show the same codes.
+        let content: Vec<_> = scope
+            .content
+            .iter()
+            .filter(|content| read.is_new_for(content, &scope.resources, "Font"))
+            .collect();
+        if content.is_empty() {
+            continue;
+        }
         let fonts = scope
             .resources
             .get("Font")
             .and_then(|f| resolve_dict(document, f))
             .unwrap_or_default();
-        for (name, codes) in scope.content.iter().flat_map(|content| &content.shown) {
+        for (name, codes) in content.into_iter().flat_map(|content| &content.shown) {
             if let Some(font) = fonts.get(name).and_then(Object::as_reference) {
                 out.entry(font).or_default().extend(codes.iter().cloned());
             }
@@ -472,11 +489,7 @@ fn subset_missing(
         f.get("FontDescriptor")
             .and_then(|d| resolve_dict(document, d))
     };
-    let program = |d: &Dict, key: &str| {
-        d.get(key)
-            .and_then(|s| resolve(document, s))
-            .and_then(|s| s.decode_stream_data().ok())
-    };
+    let program = |d: &Dict, key: &str| d.get(key).and_then(|s| document.stream_data_at(s).ok());
     let mut missing = Vec::new();
     match subtype {
         "Type0" => {
@@ -512,7 +525,8 @@ fn subset_missing(
             };
             let map = match cid_font
                 .get("CIDToGIDMap")
-                .and_then(|m| resolve(document, m))
+                .and_then(|m| document.resolve_in_the_clear(m).ok())
+                .as_deref()
             {
                 Some(Object::Name(n)) if n == "Identity" => None,
                 None => None,
@@ -581,7 +595,7 @@ fn subset_missing(
                 return None;
             }
             for code in codes {
-                let name = glyph_name(encoding.as_ref(), type1.as_ref(), code)?;
+                let name = glyph_name(encoding.as_deref(), type1.as_ref(), code)?;
                 let present = match (&char_set, &type1) {
                     (_, Some(t)) => t.has_glyph(&name),
                     (Some(set), None) => set.contains(&name),
@@ -756,8 +770,8 @@ fn check_pages_and_annotations(
                 .with_page(page),
             );
         }
-        let Some(Object::Array(annots)) = dict.get("Annots").and_then(|a| resolve(document, a))
-        else {
+        let annots = dict.get("Annots").and_then(|a| resolve(document, a));
+        let Some(Object::Array(annots)) = annots.as_deref() else {
             continue;
         };
         let resolved: Vec<SharedDict> = annots

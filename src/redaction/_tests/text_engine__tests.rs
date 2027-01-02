@@ -548,3 +548,28 @@ fn test_text_after_q_is_judged_and_placed_where_it_was_before_it() {
     assert_eq!(redacted(elsewhere), (0, kept(&[tm(100.0, 700.0), show(b"CD")])));
     assert_eq!(redacted(regions(90.0, 690.0, 200.0, 720.0)), (2, kept(&[])));
 }
+
+/// Every second glyph stands in the region: the text left of a show is as many runs as
+/// it has glyphs, and a stream has no room for more than half a million of them.
+#[test]
+fn test_text_that_falls_into_too_many_runs_is_told() {
+    /// Code 1 is drawn over the whole page, and code 2 where it stands.
+    struct Alternating;
+    impl FontMetrics for Alternating {
+        fn width(&self, _f: &str, _c: u32) -> f32 {
+            0.0
+        }
+        fn drawn_box(&self, _f: &str, code: u32) -> Option<[f32; 4]> {
+            (code == 1).then_some([-10_000.0, -10_000.0, 10_000.0, 10_000.0])
+        }
+    }
+    let r = regions(0.0, 0.0, 10.0, 10.0);
+    let falls_apart = |pairs: usize| {
+        let ops = doc([1.0, 0.0, 0.0, 1.0, 100.0, 100.0], &[1, 2].repeat(pairs));
+        // Two shows, which are counted together.
+        let ops = [ops.clone(), ops].concat();
+        redact_visible_text(&ops, (&[], Wholes::Written), &r, 0.0, &Alternating).falls_apart
+    };
+    assert!(!falls_apart(MAX_RUNS_LEFT / 2));
+    assert!(falls_apart(MAX_RUNS_LEFT / 2 + 1));
+}

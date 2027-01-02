@@ -1181,3 +1181,34 @@ fn test_hex_codes_read_from_characters_match_the_string_readers() {
         assert_eq!(spaced_hex_len(h), h.replace(char::is_whitespace, "").len(), "{h:?}");
     }
 }
+
+/// A section without an end is passed over, and the end of its kind is not
+/// looked for again in all that follows.
+#[test]
+fn test_sections_that_do_not_end_are_passed_over_in_one_reading() {
+    let mut cmap = String::from("beginbfchar <41> <0058> endbfchar ");
+    cmap += &"beginbfchar ".repeat(300_000);
+    cmap += "beginbfrange <42> <43> <0059> endbfrange ";
+    cmap += &"beginbfrange ".repeat(300_000);
+    let started = crate::test_clock::thread_cpu();
+    let sections: Vec<(bool, &str)> = bf_sections_in_document_order(&cmap)
+        .map(|(kind, body)| (matches!(kind, BfSectionKind::Range), body))
+        .collect();
+    assert_eq!(sections, [(false, " <41> <0058> "), (true, " <42> <43> <0059> ")]);
+    let taken = crate::test_clock::thread_cpu().saturating_sub(started);
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}
+
+/// §9.10.3: a destination is a string of up to 512 bytes. A longer one is not given to
+/// every code of a range.
+#[test]
+fn test_a_range_does_not_repeat_a_string_longer_than_a_destination() {
+    let mapped = |units: usize| {
+        let entry = format!("<0000> <0FFF> <{}>", "0061".repeat(units));
+        let mappings = parse_bfrange_line(&entry)?;
+        Some((mappings.len(), mappings[1].1.clone()))
+    };
+    assert_eq!(mapped(3), Some((4096, "aab".to_string())));
+    assert_eq!(mapped(256), Some((4096, format!("{}b", "a".repeat(255)))));
+    assert_eq!(mapped(257), None);
+}

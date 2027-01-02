@@ -1,5 +1,13 @@
 use super::*;
 
+fn parse_xref_stream(reader: &mut Cursor<Vec<u8>>, offset: u64) -> Result<CrossRefTable> {
+    parse_stream_within(reader, offset, &SectionBytes::of(reader.get_ref().len() as u64))
+}
+
+fn parse_traditional_xref(reader: &mut Cursor<Vec<u8>>, offset: u64) -> Result<CrossRefTable> {
+    parse_table_within(reader, offset, &SectionBytes::of(reader.get_ref().len() as u64))
+}
+
 /// A file of a few objects is opened reading a few kilobytes for its
 /// cross-reference table and tail, not a fixed 256 KB block zeroed first.
 #[test]
@@ -343,7 +351,7 @@ fn test_hybrid_xrefstm_supplement_is_merged() {
     pdf.extend_from_slice(trailer.as_bytes());
 
     let mut cursor = Cursor::new(pdf);
-    let table = parse_xref_iterative(&mut cursor, off_classic as u64).unwrap();
+    let table = parse_xref(&mut cursor, off_classic as u64).unwrap();
 
     // Object 1 from the classic table, object 2 ONLY from the /XRefStm.
     assert!(table.get(1).is_some(), "classic-table object 1 must resolve");
@@ -360,7 +368,7 @@ fn test_hybrid_xrefstm_supplement_is_merged() {
 #[test]
 fn test_hidden_objects_of_a_hybrid_file_are_not_deleted() {
     let (pdf, classic) = hybrid_file(0x01);
-    let table = parse_xref_iterative(&mut Cursor::new(pdf), classic).unwrap();
+    let table = parse_xref(&mut Cursor::new(pdf), classic).unwrap();
     assert!(!table.freed_by_update(2));
     // The stream's entry is read; the classic table's free one is ignored.
     let e = table.get(2).expect("object 2");
@@ -372,7 +380,7 @@ fn test_hidden_objects_of_a_hybrid_file_are_not_deleted() {
 #[test]
 fn test_a_hybrid_object_free_in_both_sections_stays_free() {
     let (pdf, classic) = hybrid_file(0x00);
-    let table = parse_xref_iterative(&mut Cursor::new(pdf), classic).unwrap();
+    let table = parse_xref(&mut Cursor::new(pdf), classic).unwrap();
     assert!(!table.get(2).expect("object 2").in_use);
 }
 
@@ -390,7 +398,7 @@ fn test_an_update_freeing_a_hidden_object_is_not_undone_by_its_stream() {
         )
         .as_bytes(),
     );
-    let table = parse_xref_iterative(&mut Cursor::new(pdf), update as u64 + 1).unwrap();
+    let table = parse_xref(&mut Cursor::new(pdf), update as u64 + 1).unwrap();
     assert!(!table.get(2).expect("object 2").in_use);
     assert!(table.freed_by_update(2));
 }
@@ -942,32 +950,28 @@ fn test_a_compressed_entry_whose_index_overflows_is_refused() {
 
 #[test]
 fn test_find_stream_length_basic() {
-    let data = b"/Type /XRef /Length 1234 /W [1 2 2]";
+    let data = b"1 0 obj << /Type /XRef /Length 1234 /W [1 2 2] >> stream";
     let result = find_stream_length(data);
     assert_eq!(result, Some(1234));
 }
 
 #[test]
 fn test_find_stream_length_no_length() {
-    let data = b"/Type /XRef /W [1 2 2]";
+    let data = b"1 0 obj << /Type /XRef /W [1 2 2] >> stream";
     let result = find_stream_length(data);
     assert!(result.is_none());
 }
 
 #[test]
 fn test_find_stream_length_indirect_reference() {
-    // /Length 5 0 R -> can't resolve without full parsing
-    let data = b"/Type /XRef /Length 5 0 R";
-    // First digit should parse, but it would get "5" as the length
-    // Actually it would parse "5" as a valid number
-    let result = find_stream_length(data);
-    // It parses the first integer it finds after /Length
-    assert_eq!(result, Some(5));
+    // The object that holds it is found through the table this stream holds.
+    let data = b"1 0 obj << /Type /XRef /Length 5 0 R >> stream";
+    assert_eq!(find_stream_length(data), None);
 }
 
 #[test]
 fn test_find_stream_length_zero() {
-    let data = b"/Length 0";
+    let data = b"1 0 obj << /Length 0 >> stream";
     let result = find_stream_length(data);
     assert_eq!(result, Some(0));
 }
@@ -1028,4 +1032,110 @@ fn test_split_lines_single_line() {
 fn test_xref_entry_type_debug() {
     let debug = format!("{:?}", XRefEntryType::Compressed);
     assert!(debug.contains("Compressed"));
+}
+
+/// A file of `links` tables, each with the entry of an object of its own and a link to
+/// the one before; `supplement` gives the rest of a trailer for the number of its table.
+fn chain_of_tables(
+    start: &[u8],
+    links: usize,
+    supplement: impl Fn(usize) -> String,
+) -> (Vec<u8>, u64) {
+    let mut file = start.to_vec();
+    let mut previous = String::new();
+    let mut last = 0;
+    for link in 0..links {
+        last = file.len();
+        let (id, rest) = (link + 1, supplement(link));
+        file.extend(
+            format!(
+                "xref\n{id} 1\n{link:010} 00000 n \n\
+                 trailer\n<< /Size {} /Root 1 0 R {previous} {rest} >>\nstartxref\n0\n%%EOF\n",
+                links + 1
+            )
+            .bytes(),
+        );
+        previous = format!("/Prev {last}");
+    }
+    (file, last as u64)
+}
+
+/// The cross-reference sections of a file each have bytes of their own (§7.5.8): links
+/// that lead into one large stretch again and again end the reading.
+#[test]
+fn test_links_into_the_same_bytes_end_the_reading() {
+    let digits = vec![b'1'; 300_000];
+    let read = |links, supplement: fn(usize) -> String| {
+        let (file, last) = chain_of_tables(&digits, links, supplement);
+        parse_xref(&mut Cursor::new(file), last)
+            .map(|table| table.len())
+            .map_err(|e| e.to_string())
+    };
+    // A file with many updates, and one whose few supplements cannot be read.
+    assert_eq!(read(400, |_| String::new()), Ok(400));
+    assert_eq!(read(3, |link| format!("/XRefStm {link}")), Ok(3));
+    assert_eq!(
+        read(400, |link| format!("/XRefStm {link}")),
+        Err(Error::InvalidPdf("the cross-reference sections overlap".to_string()).to_string())
+    );
+
+    // A stream of a few kilobytes that decodes to eight megabytes, whose rows are not
+    // those of a predictor: it is refused, but it was decoded.
+    use std::io::Write as _;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder.write_all(&vec![9; 8 << 20]).expect("compressed");
+    let data = encoder.finish().expect("compressed");
+    let blanks = " ".repeat(64);
+    let mut stream = format!(
+        "{blanks}1 0 obj\n<< /Type /XRef /Size 9 /W [1 2 1] /Filter /FlateDecode /DecodeParms \
+         << /Predictor 12 /Columns 4 >> /Length {} >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    stream.extend(data);
+    stream.extend(b"\nendstream\nendobj\n");
+    let read = |links| {
+        let (file, last) = chain_of_tables(&stream, links, |link| format!("/XRefStm {link}"));
+        parse_xref(&mut Cursor::new(file), last)
+            .map(|table| table.len())
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(read(3), Ok(3));
+    assert_eq!(
+        read(40),
+        Err(Error::InvalidPdf("the cross-reference sections overlap".to_string()).to_string())
+    );
+}
+
+/// The length is the entry of the stream's own dictionary, not one that is written in a
+/// string, a comment, a longer name or a dictionary in it.
+#[test]
+fn test_find_stream_length_reads_the_entry_of_the_dictionary() {
+    for (dictionary, expected) in [
+        ("<< /Lengthy 7 /Length 12 >>", Some(12)),
+        ("<< /Note (/Length 7) /Length 12 >>", Some(12)),
+        ("<< /DecodeParms << /Length 7 >> /Length 12 >>", Some(12)),
+        ("<< % /Length 7\n /Length % 7\n 12 >>", Some(12)),
+        ("<< /DecodeParms << /Length 7 >> >>", None),
+        ("<< /Length -12 >>", None),
+        ("<< /Length 12", None),
+    ] {
+        let data = format!("1 0 obj {dictionary} stream");
+        assert_eq!(find_stream_length(data.as_bytes()), expected, "{dictionary}");
+    }
+}
+
+/// The offset is the number right after the keyword (§7.5.5), not a number farther on.
+#[test]
+fn test_the_number_after_startxref_is_its_offset() {
+    let found = |after: &str| {
+        let pdf = format!("%PDF-1.6\nstartxref{after}");
+        find_xref_offset(&mut Cursor::new(pdf.into_bytes())).ok()
+    };
+    assert_eq!(found("\r\n12\r\n%%EOF"), Some(12));
+    assert_eq!(found(" 12 %%EOF"), Some(12));
+    assert_eq!(found("\r12\r%%EOF"), Some(12));
+    assert_eq!(found("\n% where it is\n12\n%%EOF"), Some(12));
+    assert_eq!(found("\nnone\n12\n%%EOF"), None);
+    assert_eq!(found("\n99999999999999999999999\n12\n"), None);
 }

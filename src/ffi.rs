@@ -96,7 +96,7 @@ use crate::search::{SearchOptions, SearchResult as RustSearchResult, TextSearche
 // else may dereference or free a handle pointer.
 
 /// A type the C ABI hands out as an opaque handle.
-trait FfiHandle: Sized {
+pub(crate) trait FfiHandle: Sized {
     /// The kind's name, as error messages give it.
     const NAME: &'static str;
     /// The tag at the start of every allocation of this kind.
@@ -183,7 +183,7 @@ ffi_handles! {
 }
 
 /// Hand `value` to C as a handle of its kind.
-fn into_handle<T: FfiHandle>(value: T) -> *mut T {
+pub(crate) fn into_handle<T: FfiHandle>(value: T) -> *mut T {
     Box::into_raw(Box::new(Tagged { tag: T::TAG, value })) as *mut T
 }
 
@@ -210,7 +210,7 @@ fn checked_handle<T: FfiHandle>(ptr: *const T) -> *mut Tagged<T> {
 /// non-null, valid, and no concurrent `&mut` alias exists.
 #[allow(unsafe_code)]
 #[inline(always)]
-fn handle_ref<'a, T: FfiHandle>(ptr: *const T) -> &'a T {
+pub(crate) fn handle_ref<'a, T: FfiHandle>(ptr: *const T) -> &'a T {
     let tagged = checked_handle(ptr);
     // SAFETY: tag checked above; Handle Ownership Contract — see module docs.
     unsafe { &(*tagged).value }
@@ -5088,7 +5088,7 @@ pub extern "C" fn pdf_barcode_free(handle: *mut FfiBarcodeImage) {
 /// Opaque handle for SignatureInfo extracted from a PDF
 #[cfg(feature = "signatures")]
 pub struct FfiSignatureInfo {
-    info: crate::signatures::SignatureInfo,
+    pub(crate) info: crate::signatures::SignatureInfo,
 }
 
 #[cfg(not(feature = "signatures"))]
@@ -5391,10 +5391,10 @@ pub extern "C" fn pdf_document_get_signature_count(
                 return -1;
             }
             let doc = handle_ref(document_handle as *const PdfDocument);
-            match crate::signatures::count_signatures(doc) {
-                Ok(n) => {
+            match doc.signatures_shared() {
+                Ok(list) => {
                     set_error(error_code, ERR_SUCCESS);
-                    n as i32
+                    list.len() as i32
                 },
                 Err(e) => {
                     set_error(error_code, classify_error(&e));
@@ -5425,8 +5425,8 @@ pub extern "C" fn pdf_document_get_signature(
                 return ptr::null_mut();
             }
             let doc = handle_ref(document_handle as *const PdfDocument);
-            match crate::signatures::enumerate_signatures(doc) {
-                Ok(list) => match list.into_iter().nth(index as usize) {
+            match doc.signatures_shared() {
+                Ok(list) => match list.get(index as usize).cloned() {
                     Some(info) => {
                         set_error(error_code, ERR_SUCCESS);
                         into_handle(FfiSignatureInfo { info }) as *mut std::ffi::c_void

@@ -1,5 +1,6 @@
 //! Path rasterizer - renders PDF paths using tiny-skia.
 
+use super::page_buffers::{rows_of_fill, rows_of_stroke};
 use super::{
     create_fill_paint, create_stroke_paint, guarded_fill_path, guarded_stroke_path,
     paint_with_nonsep_blend, pdf_blend_mode_is_nonseparable,
@@ -53,11 +54,7 @@ impl PathRasterizer {
     ) {
         let paint = create_stroke_paint(gs, &gs.blend_mode);
 
-        let dash = if !gs.dash_pattern.0.is_empty() {
-            tiny_skia::StrokeDash::new(gs.dash_pattern.0.clone(), gs.dash_pattern.1)
-        } else {
-            None
-        };
+        let dash = stroke_dash(gs, 1.0, path, gs.line_width, transform);
 
         let stroke = Stroke {
             width: gs.line_width,
@@ -106,6 +103,7 @@ impl PathRasterizer {
             let paint = create_fill_paint(gs, "Normal");
             paint_with_nonsep_blend(pixmap, mode, |scratch| {
                 guarded_fill_path(scratch, path, &paint, fill_rule, transform, clip_mask);
+                rows_of_fill(path, transform)
             });
             return;
         }
@@ -140,10 +138,17 @@ impl PathRasterizer {
         // §10.6.5 automatic stroke adjustment: with /SA true, a stroke made of
         // axis-aligned lines is drawn in device space at a whole number of pixels
         // wide, placed on the pixel grid (its dash lengths scaled with it).
+        let rows = rows_of_stroke(path, transform, gs);
         let adjusted = adjusted_stroke(path, transform, gs);
         let (path, transform, width, dash) = match &adjusted {
-            Some((p, w, scale)) => (p, Transform::identity(), *w, stroke_dash(gs, *scale)),
-            None => (path, transform, gs.line_width, stroke_dash(gs, 1.0)),
+            Some((p, w, scale)) => {
+                let device = Transform::identity();
+                (p, device, *w, stroke_dash(gs, *scale, p, *w, device))
+            },
+            None => {
+                let dash = stroke_dash(gs, 1.0, path, gs.line_width, transform);
+                (path, transform, gs.line_width, dash)
+            },
         };
 
         let stroke = Stroke {
@@ -168,6 +173,7 @@ impl PathRasterizer {
                     clip_mask,
                     self.thin_line_floor,
                 );
+                rows
             });
             return;
         }
@@ -222,15 +228,184 @@ pub(crate) fn adjusted_stroke(
 }
 
 /// The dash of a stroke: the graphics state's pattern, in user space, or scaled by
-/// `scale` when the stroke is drawn in device space (an adjusted one).
-pub(crate) fn stroke_dash(gs: &GraphicsState, scale: f32) -> Option<tiny_skia::StrokeDash> {
-    if gs.dash_pattern.0.is_empty() {
+/// `scale` when the stroke is drawn in device space (an adjusted one). None, for a
+/// solid line, where it would cut `path` into more dashes than one may have, or than are
+/// left to the page, and where the caps of the dashes (§8.4.3.3) cover the gaps.
+///
+/// `width` is that of the stroke of `path`, which `transform` brings to the device.
+pub(crate) fn stroke_dash(
+    gs: &GraphicsState,
+    scale: f32,
+    path: &Path,
+    width: f32,
+    transform: Transform,
+) -> Option<tiny_skia::StrokeDash> {
+    // None for a pattern that is empty or has no length: that line is solid anyway.
+    let pattern: Vec<f32> = gs.dash_pattern.0.iter().map(|d| d * scale).collect();
+    let phase = gs.dash_pattern.1 * scale;
+    let mut dash = tiny_skia::StrokeDash::new(pattern.clone(), phase)?;
+    let has_caps = matches!(gs.line_cap, 1 | 2);
+    let period: f64 = pattern.iter().copied().map(f64::from).sum();
+    let mut of_period = pattern.len() / 2;
+    if has_caps {
+        // No line is drawn thinner than a pixel.
+        let pixel = 1.0 / super::largest_stretch(transform) as f32;
+        let drawn = without_covered_gaps(&pattern, width.max(pixel) / WIDTHS_OF_COVERED_GAP);
+        of_period = drawn.len() / 2;
+        if of_period == 0 {
+            return None;
+        }
+        if drawn.len() < pattern.len() {
+            dash = tiny_skia::StrokeDash::new(drawn, phase)?;
+        }
+    }
+    let dashes = longest_length(path) / period * of_period as f64;
+    let weight = if has_caps { WEIGHT_OF_CAPS } else { 1.0 };
+    // The rasteriser paints nothing of a path it would cut into more.
+    if dashes * weight > MAX_DASHES_OF_PATH {
+        super::page_renderer::report_skipped(format!(
+            "a path of more than {} dashes is drawn as a solid line",
+            MAX_DASHES_OF_PATH / weight
+        ));
         return None;
     }
-    tiny_skia::StrokeDash::new(
-        gs.dash_pattern.0.iter().map(|d| d * scale).collect(),
-        gs.dash_pattern.1 * scale,
-    )
+    take_dashes(dashes * weight).then_some(dash)
+}
+
+/// The dashes and gaps of `pattern` as they are drawn: dashes with no more than `covered`
+/// between them are one. Empty for a solid line.
+fn without_covered_gaps(pattern: &[f32], covered: f32) -> Vec<f32> {
+    let mut drawn: Vec<[f32; 2]> = Vec::with_capacity(pattern.len() / 2);
+    for &[dash, gap] in pattern.as_chunks::<2>().0 {
+        match drawn.last_mut() {
+            Some(last) if last[1] <= covered => *last = [last[0] + last[1] + dash, gap],
+            _ => drawn.push([dash, gap]),
+        }
+    }
+    if matches!(drawn[..], [[_, gap]] if gap <= covered) {
+        drawn.clear();
+    }
+    drawn.concat()
+}
+
+/// A gap is covered by the caps of its dashes when this many of them make up the width of
+/// the line: between two round caps that close, less than a ten-thousandth of the width is
+/// left open. Drawn one by one, such dashes lie on each other, and the rasteriser takes the
+/// square of their number for them.
+const WIDTHS_OF_COVERED_GAP: f32 = 64.0;
+
+/// The most dashes one path is cut into. A path with more, whose dashes are far smaller
+/// than a pixel or which runs far off the page, is drawn solid.
+const MAX_DASHES_OF_PATH: f64 = 1_000_000.0;
+
+/// What a dash with caps counts for: it is an outline of its own, of curves.
+const WEIGHT_OF_CAPS: f64 = 4.0;
+
+/// The most dashes the strokes of a page are cut into. A dash as long as a pixel fills
+/// an A4 page at 300 dpi with dotted lines twice over before it is reached; one far
+/// smaller than a pixel reaches it with a single line.
+const MAX_DASHES: f64 = 4_000_000.0;
+
+thread_local! {
+    /// The dashes left to the page being drawn on this thread; none outside one.
+    static DASHES_LEFT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// While it lives, the strokes drawn on this thread are those of one page.
+pub(crate) struct PageDashes {
+    outer: Option<f64>,
+}
+
+impl PageDashes {
+    pub(crate) fn begin() -> Self {
+        let outer = DASHES_LEFT.get();
+        DASHES_LEFT.set(outer.or(Some(MAX_DASHES)));
+        Self { outer }
+    }
+}
+
+impl Drop for PageDashes {
+    fn drop(&mut self) {
+        // What is drawn within a page counts for it.
+        if self.outer.is_none() {
+            DASHES_LEFT.set(None);
+        }
+    }
+}
+
+/// The dashes the page being drawn on this thread can still take.
+#[cfg(test)]
+pub(crate) fn dashes_left() -> f64 {
+    DASHES_LEFT.get().unwrap_or(MAX_DASHES)
+}
+
+/// While it lives, the dashes taken on this thread are given back when it ends.
+pub(crate) struct DashesKept {
+    left: Option<f64>,
+}
+
+impl DashesKept {
+    pub(crate) fn begin() -> Self {
+        Self {
+            left: DASHES_LEFT.get(),
+        }
+    }
+}
+
+impl Drop for DashesKept {
+    fn drop(&mut self) {
+        DASHES_LEFT.set(self.left);
+    }
+}
+
+/// Takes `dashes` of those left to the page. The first time there are not as many, it
+/// says so, and refuses from then on.
+fn take_dashes(dashes: f64) -> bool {
+    let left = DASHES_LEFT.get().unwrap_or(MAX_DASHES);
+    let is_granted = dashes <= left && left > 0.0;
+    if DASHES_LEFT.get().is_some() {
+        DASHES_LEFT.set(Some(if is_granted { left - dashes } else { 0.0 }));
+    }
+    if !is_granted && left > 0.0 {
+        super::page_renderer::report_skipped(format!(
+            "the dashed lines of the page have more than {MAX_DASHES} dashes; the rest of them \
+             are drawn solid"
+        ));
+    }
+    is_granted
+}
+
+/// A length that `path` is no longer than: of its lines, and of the lines between the
+/// control points of its curves.
+fn longest_length(path: &Path) -> f64 {
+    use tiny_skia::{PathSegment, Point};
+    let between = |a: Point, b: Point| {
+        (f64::from(a.x) - f64::from(b.x)).hypot(f64::from(a.y) - f64::from(b.y))
+    };
+    let (mut start, mut last) = (Point::zero(), Point::zero());
+    let mut length = 0.0;
+    for segment in path.segments() {
+        match segment {
+            PathSegment::MoveTo(p) => (start, last) = (p, p),
+            PathSegment::LineTo(p) => {
+                length += between(last, p);
+                last = p;
+            },
+            PathSegment::QuadTo(a, p) => {
+                length += between(last, a) + between(a, p);
+                last = p;
+            },
+            PathSegment::CubicTo(a, b, p) => {
+                length += between(last, a) + between(a, b) + between(b, p);
+                last = p;
+            },
+            PathSegment::Close => {
+                length += between(last, start);
+                last = start;
+            },
+        }
+    }
+    length
 }
 
 /// The path of a stroke under `/SA true`, in device space, the width to stroke it at,

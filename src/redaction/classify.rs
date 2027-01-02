@@ -82,7 +82,7 @@ pub fn classify(
     let page = transform_bbox(local_bbox, ctm);
     let mut any = false;
     let mut all_contained = true;
-    for r in &regions.regions {
+    for r in regions.looked_at().unwrap_or_default() {
         let padded = r.padded_rect(min_padding);
         if padded.intersects(&page) {
             any = true;

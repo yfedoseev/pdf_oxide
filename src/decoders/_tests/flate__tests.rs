@@ -3,10 +3,6 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::io::Write;
 
-/// The kept inflate state reads a slice exactly as a decoder built for
-/// it does: the same bytes, the same error, the same bytes consumed, for
-/// whole, truncated, corrupt and raw streams, at a limit and without,
-/// one after another on the same state.
 /// What flate2's readers recover of a damaged zlib stream: the zlib
 /// prefix, or the raw deflate read past the two header bytes when that
 /// is longer (the recovery the decoder tries for a damaged trailer).
@@ -51,12 +47,10 @@ fn damaged_content_stream(lines: usize, at: f64) -> Vec<u8> {
     damaged
 }
 
-/// A damaged content stream decodes to the prefix flate2's own readers
+/// A damaged content stream decodes to no less than flate2's own readers
 /// recover, small (one input block, as a page's content usually is) or
-/// spanning several blocks: no more of the text before the damage is
-/// lost. How much each read is offered decides what the read that meets
-/// the damage drops; a buffer presized from the compressed length let
-/// one read take the whole small stream, and its text was lost.
+/// spanning several blocks: they drop what the read that meets the damage
+/// had decoded before it.
 #[test]
 fn test_a_damaged_stream_keeps_the_prefix_the_reader_keeps() {
     for (lines, at) in [(120, 0.6), (400, 0.5), (40_000, 0.75)] {
@@ -65,13 +59,16 @@ fn test_a_damaged_stream_keeps_the_prefix_the_reader_keeps() {
         let out = FlateDecoder::default()
             .decode(&damaged)
             .expect("a damaged prefix is recovered");
-        assert_eq!(out.len(), expected.len(), "the recovered prefix, {lines} lines");
-        assert_eq!(out, expected, "{lines} lines");
+        assert!(out.starts_with(&expected), "{lines} lines");
     }
     assert!(damaged_content_stream(40_000, 0.75).len() > 2 * READER_BLOCK);
     assert!(damaged_content_stream(120, 0.6).len() < READER_BLOCK);
 }
 
+/// The kept inflate state reads a slice as a decoder built for it does: the
+/// same bytes, the same error, the same bytes consumed, for whole, truncated
+/// and raw streams, at a limit and without, one after another on the same
+/// state; of a corrupt one it keeps no less.
 #[test]
 fn test_the_kept_inflate_state_reads_like_a_fresh_decoder() {
     let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -140,7 +137,15 @@ fn test_the_kept_inflate_state_reads_like_a_fresh_decoder() {
                 let (kept_read, kept_in) = inflate_into(input, zlib, limit, &mut kept);
                 let case = format!("{name}, zlib {zlib}, skip {skip}, limit {limit}");
                 assert_eq!(&kept[..3], &[9, 9, 9], "{case}: appended, not overwritten");
-                assert_eq!(kept[3..], fresh[3..], "{case}: bytes");
+                // Of a corrupt stream flate2's reader drops what the failing read had
+                // decoded before the damage; that is kept here.
+                let is_corrupt =
+                    matches!(&fresh_read, Err(e) if e.kind() == std::io::ErrorKind::InvalidInput);
+                if is_corrupt {
+                    assert!(kept.starts_with(&fresh), "{case}: bytes");
+                } else {
+                    assert_eq!(kept[3..], fresh[3..], "{case}: bytes");
+                }
                 assert_eq!(describe(kept_read), describe(fresh_read), "{case}: result");
                 assert_eq!(kept_in, fresh_in, "{case}: bytes consumed");
             }
@@ -504,4 +509,95 @@ fn test_the_recovered_cmap_carries_its_last_mapping() {
         out.len(),
         text.chars().rev().take(40).collect::<String>()
     );
+}
+
+/// `data` as a zlib stream whose checksum is wrong.
+fn with_a_bad_checksum(data: &[u8]) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).unwrap();
+    let mut stream = encoder.finish().unwrap();
+    *stream.last_mut().unwrap() ^= 0xFF;
+    stream
+}
+
+/// The checksum comes after all the data: a stream is not shorter for a wrong one,
+/// whatever it holds. Text that was left out here would be there for another reader,
+/// and a redaction would not see it.
+#[test]
+fn test_a_stream_with_a_wrong_checksum_is_read_to_its_end() {
+    let text = |lines: usize| -> Vec<u8> {
+        (0..lines)
+            .flat_map(|i| {
+                format!("BT 1 0 0 1 {} {i} Tm (line {i}) Tj ET\n", i * 7 % 600).into_bytes()
+            })
+            .collect()
+    };
+    let samples: Vec<u8> = (0..70_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    for data in [
+        text(1),
+        text(40),
+        text(9_000),
+        samples[..300].to_vec(),
+        samples,
+    ] {
+        let _ = crate::extractors::warnings::drain_global_warnings();
+        let out = FlateDecoder::default()
+            .decode(&with_a_bad_checksum(&data))
+            .expect("the data is whole");
+        assert!(out == data, "{} of {} bytes", out.len(), data.len());
+        assert_eq!(recovery_reports().len(), 1);
+    }
+}
+
+/// Data behind a zlib header begins after it. The bytes of that header may begin a
+/// raw stream as well, which would hold other text than every reader of zlib finds.
+#[test]
+fn test_a_zlib_header_is_not_read_as_data() {
+    let other = b"BT (other) Tj ET ".repeat(200);
+    // 0x78 0x01 are a zlib header, and the beginning of a stored block (RFC 1951
+    // §3.2.4) of 0x0701 bytes; 0x07 begins a block of a type there is none of.
+    let mut stream = vec![0x78, 0x01, 0x07, 0xFE, 0xF8];
+    stream.extend_from_slice(&other[..0x0701]);
+    stream.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    let mut as_raw = Vec::new();
+    assert!(inflate_into(&stream, false, 1 << 20, &mut as_raw).0.is_ok());
+    assert!(as_raw == other[..0x0701]);
+    assert!(FlateDecoder::default().decode(&stream).is_err());
+}
+
+/// The attempts at a damaged stream share what one stream may cost.
+#[test]
+fn test_the_attempts_at_a_damaged_stream_share_a_limit() {
+    let zeros = |length: usize| {
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&vec![0; length]).unwrap();
+        encoder.finish().unwrap()
+    };
+    let stream = zeros(600);
+    let mut attempts = Attempts::new(&stream, 1_000);
+    let mut output = Vec::new();
+    let read = attempts.inflate(&stream, false, &mut output);
+    assert_eq!((read.unwrap().unwrap(), output.len()), (600, 600));
+    let refused = attempts.inflate(&stream, false, &mut output);
+    assert_eq!(
+        refused.unwrap_err().to_string(),
+        check_limit(&[0; 1_000], 1_000).unwrap_err().to_string()
+    );
+
+    let noise: Vec<u8> = (0..200_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), Compression::none());
+    encoder.write_all(&noise).unwrap();
+    let stored = encoder.finish().unwrap();
+    let mut attempts = Attempts::new(&stored, 1 << 20);
+    assert!(attempts
+        .inflate(&stored, false, &mut output)
+        .unwrap()
+        .is_ok());
+    let read = attempts.inflate(&stored, false, &mut output).unwrap();
+    assert_eq!(read.unwrap_err().to_string(), "no more attempts");
+    assert_eq!(output, b"");
 }

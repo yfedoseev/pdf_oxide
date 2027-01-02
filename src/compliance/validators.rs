@@ -2,7 +2,7 @@
 //!
 //! This module contains the validation logic for different aspects of PDF/A compliance.
 
-use super::resources::{resolve_dict, ResourceWalk, SharedDict};
+use super::resources::{resolve_dict, ListsSeen, ResourceWalk, SharedDict};
 use super::types::{
     ComplianceError, ComplianceWarning, ErrorCode, PdfALevel, ValidationResult, WarningCode,
 };
@@ -169,7 +169,11 @@ pub(crate) fn validate_fonts(
         )));
     }
     let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut lists = ListsSeen::default();
     for scope in &walk.scopes {
+        if !lists.is_new(&scope.resources, "Font") {
+            continue;
+        }
         let Some(fonts) = scope.resources.get("Font") else {
             continue;
         };
@@ -224,9 +228,8 @@ fn check_font_unicode(
     if font.contains_key("ToUnicode") {
         return;
     }
-    let resolve = |o: &Object| match o {
-        Object::Reference(r) => document.load_object(*r).ok(),
-        other => Some(other.clone()),
+    let resolve = |o: &Object| -> Option<std::sync::Arc<Object>> {
+        Some(document.resolve_shared(o).ok()?.into_shared())
     };
     let base_font = font
         .get("BaseFont")
@@ -266,7 +269,7 @@ fn check_font_unicode(
         {
             true
         },
-        _ => match font.get("Encoding").and_then(resolve) {
+        _ => match font.get("Encoding").and_then(resolve).as_deref() {
             Some(Object::Name(n)) => matches!(
                 n.as_str(),
                 "WinAnsiEncoding" | "MacRomanEncoding" | "MacExpertEncoding" | "StandardEncoding"
@@ -460,31 +463,22 @@ fn font_program(
         return Ok(FontProgram::Embedded);
     }
     if subtype == "Type0" {
-        let descendants = match font_dict.get("DescendantFonts") {
-            Some(Object::Reference(r)) => document.load_object(*r)?,
-            Some(other) => other.clone(),
-            None => Object::Null,
-        };
-        let Some(first) = descendants.as_array().and_then(|a| a.first().cloned()) else {
+        let null = Object::Null;
+        let descendants =
+            document.resolve_shared(font_dict.get("DescendantFonts").unwrap_or(&null))?;
+        let Some(first) = descendants.as_array().and_then(|a| a.first()) else {
             return Ok(FontProgram::Missing(base_font, subtype));
         };
-        let cid = match &first {
-            Object::Reference(r) => {
-                if !seen.insert(r.id) {
-                    return Ok(FontProgram::NotChecked);
-                }
-                document.load_object(*r)?
-            },
-            other => other.clone(),
-        };
+        if first.as_reference().is_some_and(|r| !seen.insert(r.id)) {
+            return Ok(FontProgram::NotChecked);
+        }
+        let cid = document.resolve_shared(first)?;
         return font_program(&cid, document, seen);
     }
 
-    let descriptor = match font_dict.get("FontDescriptor") {
-        Some(Object::Reference(r)) => document.load_object(*r).ok(),
-        Some(other) => Some(other.clone()),
-        None => None,
-    };
+    let descriptor = font_dict
+        .get("FontDescriptor")
+        .and_then(|d| document.resolve_shared(d).ok());
     let has_file = descriptor
         .as_ref()
         .and_then(|d| d.as_dict())
@@ -599,9 +593,8 @@ pub(crate) fn pdfa_output_intent_channels(
     document: &PdfDocument,
     catalog: &std::collections::HashMap<String, Object>,
 ) -> Option<i64> {
-    let resolve = |o: &Object| match o {
-        Object::Reference(r) => document.load_object(*r).ok(),
-        other => Some(other.clone()),
+    let resolve = |o: &Object| -> Option<std::sync::Arc<Object>> {
+        Some(document.resolve_shared(o).ok()?.into_shared())
     };
     let intents = resolve(catalog.get("OutputIntents")?)?;
     intents
@@ -614,7 +607,7 @@ pub(crate) fn pdfa_output_intent_channels(
                 return None;
             }
             let profile = resolve(intent.get("DestOutputProfile")?)?;
-            match profile {
+            match &*profile {
                 Object::Stream { dict, .. } => {
                     Some(dict.get("N").and_then(|n| n.as_integer()).unwrap_or(0))
                 },
@@ -664,16 +657,21 @@ pub fn validate_transparency(
     }
 
     // PDF/A-1 admits no transparency; every named way a page can use it is
-    // found by `transparency::page_transparency` (graphics-state soft masks,
+    // found by `transparency::PageTransparency` (graphics-state soft masks,
     // constant alpha and blend modes, transparency groups, soft-masked
     // images, through reachable form XObjects).
+    let mut transparency = super::transparency::PageTransparency::of(document);
     for page_num in 0..document.page_count()? {
-        for found in super::transparency::page_transparency(document, page_num)? {
+        let goes_on = transparency.each_on_page(page_num, |found| {
             result.add_error(
                 ComplianceError::new(ErrorCode::TransparencyNotAllowed, found.describe())
                     .with_location(format!("page {}", page_num + 1))
                     .with_clause("6.4"),
             );
+            result.errors.len() <= super::findings::MAX_FINDINGS
+        })?;
+        if !goes_on {
+            break;
         }
     }
 
@@ -805,7 +803,7 @@ pub fn validate_alternate_presentations(
         .enumerate()
         .filter(|(_, r)| {
             document
-                .load_object(**r)
+                .load_object_shared(**r)
                 .ok()
                 .and_then(|p| p.as_dict().map(|d| d.contains_key("PresSteps")))
                 .unwrap_or(false)
@@ -855,8 +853,9 @@ pub fn validate_javascript(
     // action, and every action its /Next chain reaches (§12.6).
     let page_refs = document.all_page_refs().unwrap_or_default();
     let load = |r| document.load_object_shared(r).ok();
+    let mut reader = crate::actions::ActionReader::new(&load);
     for owner in crate::actions::action_owners(&catalog_dict, &page_refs, &load) {
-        for trigger in crate::actions::triggers_reaching(owner.dict(), "JavaScript", &load) {
+        for trigger in reader.javascript_triggers(owner.dict()) {
             result.add_error(
                 ComplianceError::new(
                     ErrorCode::JavaScriptNotAllowed,
@@ -911,11 +910,17 @@ pub fn validate_embedded_files(
             // read here are the catalog's and the pages'.
             let mut anchored: std::collections::HashSet<ObjectRef> =
                 std::collections::HashSet::new();
+            let mut lists: std::collections::HashSet<ObjectRef> = std::collections::HashSet::new();
             let mut anchor = |owner: Option<&HashMap<String, Object>>| -> Result<()> {
-                if let Some(af) = owner.and_then(|d| d.get("AF")) {
-                    if let Object::Array(specs) = document.resolve_references(af, 1)? {
-                        anchored.extend(specs.iter().filter_map(|s| s.as_reference()));
-                    }
+                let Some(af) = owner.and_then(|d| d.get("AF")) else {
+                    return Ok(());
+                };
+                // Pages may name one list.
+                if af.as_reference().is_some_and(|r| !lists.insert(r)) {
+                    return Ok(());
+                }
+                if let Some(specs) = document.resolve_shared(af)?.as_array() {
+                    anchored.extend(specs.iter().filter_map(|s| s.as_reference()));
                 }
                 Ok(())
             };
@@ -1199,14 +1204,20 @@ pub fn validate_optional_content(
         let mut ordered = std::collections::HashSet::new();
         let mut stack: Vec<Object> = d.get("Order").cloned().into_iter().collect();
         let mut budget = 100_000usize;
+        // An array that is named again lists the same groups.
+        let mut opened = std::collections::HashSet::new();
         while let Some(item) = stack.pop() {
             budget = budget.saturating_sub(1);
             if budget == 0 {
                 break;
             }
             match item {
-                Object::Reference(r) => match document.load_object(r) {
-                    Ok(Object::Array(inner)) => stack.extend(inner),
+                Object::Reference(r) => match document.load_object_shared(r).as_deref() {
+                    Ok(Object::Array(inner)) => {
+                        if opened.insert(r) {
+                            stack.extend(inner.iter().cloned());
+                        }
+                    },
                     _ => {
                         ordered.insert(r);
                     },

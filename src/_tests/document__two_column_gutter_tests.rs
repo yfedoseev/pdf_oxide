@@ -37,6 +37,7 @@ fn run_from(row: &str) -> Option<TextSpan> {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         text,
         bbox: crate::geometry::Rect {

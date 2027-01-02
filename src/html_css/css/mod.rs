@@ -24,6 +24,7 @@ pub use calc::{
     parse_expr as parse_calc_expr, Context as CalcContext, EvalError as CalcError,
     Expr as CalcExpr, Unit,
 };
+pub(crate) use cascade::cascade_for_conversion;
 pub use cascade::{
     apply_inline_declarations, cascade, initial_value, pseudo_content_for, pseudo_content_with,
     pseudo_value_for, ComputedStyles, PseudoKind, ResolvedValue,

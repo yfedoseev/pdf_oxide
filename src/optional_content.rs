@@ -25,7 +25,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
+use crate::limits::Allowance;
 use crate::object::{Object, ObjectRef};
 
 /// The entry under which [`default_off_groups`] holds a group: its object
@@ -186,8 +187,20 @@ fn apply_usage(doc: &PdfDocument, off: &mut HashSet<String>, event: &str, state_
     let Some(apps) = d.as_dict().and_then(|d| resolve_indirect(d.get("AS"), doc)) else {
         return;
     };
-    for app in apps.as_array().map(Vec::as_slice).unwrap_or_default() {
-        let Some(app) = resolve_indirect(Some(app), doc) else {
+    let mut lists = HashSet::new();
+    let mut judged = HashSet::new();
+    let has_event = |categories: Option<&Object>| {
+        categories
+            .and_then(|c| doc.resolve_shared(c).ok())
+            .is_some_and(|c| {
+                c.as_array()
+                    .is_some_and(|c| c.iter().any(|o| o.as_name() == Some(event)))
+            })
+    };
+    // Any number of entries may name one array of categories.
+    let mut shared: HashMap<ObjectRef, bool> = HashMap::new();
+    for app in distinct_entries(&apps) {
+        let Ok(app) = doc.resolve_shared(app) else {
             continue;
         };
         let Some(app) = app.as_dict() else {
@@ -195,31 +208,42 @@ fn apply_usage(doc: &PdfDocument, off: &mut HashSet<String>, event: &str, state_
         };
         let is_event =
             resolve_indirect(app.get("Event"), doc).is_some_and(|e| e.as_name() == Some(event));
-        let categories = resolve_indirect(app.get("Category"), doc);
-        let names_category = categories
-            .as_ref()
-            .and_then(Object::as_array)
-            .is_some_and(|c| c.iter().any(|o| o.as_name() == Some(event)));
+        let categories = app.get("Category");
+        let names_category = match categories.and_then(Object::as_reference) {
+            Some(r) => *shared.entry(r).or_insert_with(|| has_event(categories)),
+            None => has_event(categories),
+        };
         if !is_event || !names_category {
             continue;
         }
-        let groups = resolve_indirect(app.get("OCGs"), doc);
-        for item in groups
-            .as_ref()
-            .and_then(Object::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
+        // A group's state is the same wherever it is listed.
+        let list = app.get("OCGs");
+        if let Some(r) = list.and_then(Object::as_reference) {
+            if !lists.insert(r.id) {
+                continue;
+            }
+        }
+        let Some(groups) = resolve_indirect(list, doc) else {
+            continue;
+        };
+        for item in distinct_entries(&groups) {
+            if item.as_reference().is_some_and(|r| !judged.insert(r.id)) {
+                continue;
+            }
             let Some((key, group)) = group_entry(item, doc, true) else {
                 continue;
             };
-            let state = resolve_indirect(group.get("Usage"), doc)
-                .and_then(|u| {
-                    u.as_dict()
-                        .and_then(|u| resolve_indirect(u.get(event), doc))
-                })
-                .and_then(|v| v.as_dict().and_then(|v| v.get(state_key)).cloned());
-            let name_key = group_name(&group).map(|n| unidentified_key(&n));
+            let entry = |of: &Object, key: &str| {
+                let value = of.as_dict()?.get(key)?;
+                Some(doc.resolve_shared(value).ok()?.into_shared())
+            };
+            let state = entry(&group, "Usage")
+                .and_then(|usage| entry(&usage, event))
+                .and_then(|view| view.as_dict()?.get(state_key).cloned());
+            let name_key = group
+                .as_dict()
+                .and_then(group_name)
+                .map(|n| unidentified_key(&n));
             match state.as_ref().and_then(Object::as_name) {
                 Some("OFF") => {
                     off.insert(key);
@@ -342,24 +366,11 @@ fn config_off(
     // ([`no_part_key`]), so that a membership dictionary's /P policy leaves it
     // out rather than counting it as on.
     let config_intents = intent_names(config.get("Intent"), doc);
-    if !config_intents.iter().any(|i| i == "All") {
-        let groups = collect_ocg_intents(oc_dict.get("OCGs"), doc, by_identity);
-        let takes_part = |group: &str| {
-            !config_intents.is_empty()
-                && groups.get(group).is_none_or(|intents| {
-                    intents
-                        .iter()
-                        .any(|i| i == "All" || config_intents.contains(i))
-                })
-        };
-        off.retain(|group| takes_part(group.as_str()));
+    if !config_intents.contains("All") {
+        let idle = groups_without_part(oc_dict.get("OCGs"), &config_intents, doc, by_identity);
+        off.retain(|group| !config_intents.is_empty() && !idle.contains(group));
         if by_identity {
-            #[expect(clippy::iter_over_hash_type, reason = "inserts into a set")]
-            for group in groups.keys() {
-                if !takes_part(group.as_str()) {
-                    off.insert(no_part_key(group));
-                }
-            }
+            off.extend(idle.iter().map(|group| no_part_key(group)));
         }
     }
 
@@ -369,9 +380,13 @@ fn config_off(
 /// An `/Intent` value — a name or an array of names — defaulting to `/View`
 /// when absent. An empty array is no intent at all (§8.11.2.3), not the
 /// default.
-fn intent_names(obj: Option<&Object>, doc: &PdfDocument) -> Vec<String> {
-    match resolve_indirect(obj, doc) {
-        Some(Object::Name(n)) => vec![n],
+fn stated_intents(obj: Option<&Object>, doc: &PdfDocument) -> Vec<String> {
+    stated_intents_within(obj, doc, &Allowance::of(usize::MAX))
+}
+
+fn stated_intents_within(obj: Option<&Object>, doc: &PdfDocument, room: &Allowance) -> Vec<String> {
+    match resolve_within(obj, doc, room).as_deref() {
+        Some(Object::Name(n)) => vec![n.clone()],
         Some(Object::Array(a)) => a
             .iter()
             .filter_map(|o| o.as_name().map(str::to_string))
@@ -380,44 +395,76 @@ fn intent_names(obj: Option<&Object>, doc: &PdfDocument) -> Vec<String> {
     }
 }
 
-/// Each optional-content group's `/Name` and its intents, from `/OCGs`.
-fn collect_ocg_intents(
+/// [`stated_intents`] as a set, to look one up in.
+fn intent_names(obj: Option<&Object>, doc: &PdfDocument) -> HashSet<String> {
+    stated_intents(obj, doc).into_iter().collect()
+}
+
+/// The groups of `/OCGs` with no intent among `config_intents`. What a group
+/// with no `/Name`, or one not listed, is for is not known: it takes part.
+fn groups_without_part(
     arr_obj: Option<&Object>,
+    config_intents: &HashSet<String>,
     doc: &PdfDocument,
     by_identity: bool,
-) -> HashMap<String, Vec<String>> {
-    let mut out = HashMap::new();
+) -> HashSet<String> {
+    let takes_part = |intent: Option<&Object>| {
+        let intents = intent_names(intent, doc);
+        !config_intents.is_empty()
+            && (intents.contains("All") || !intents.is_disjoint(config_intents))
+    };
+    // Any number of groups may name one array of intents.
+    let mut shared: HashMap<u32, bool> = HashMap::new();
+    let mut idle = HashSet::new();
     let Some(arr) = resolve_indirect(arr_obj, doc) else {
-        return out;
+        return idle;
     };
-    let Some(arr) = arr.as_array() else {
-        return out;
-    };
-    for item in arr {
-        if let Some((key, d)) = group_entry(item, doc, by_identity) {
-            out.insert(key, intent_names(d.get("Intent"), doc));
+    for item in distinct_entries(&arr) {
+        let Some((key, group)) = group_entry(item, doc, by_identity) else {
+            continue;
+        };
+        let intent = group.as_dict().and_then(|d| d.get("Intent"));
+        let has_part = match intent.and_then(Object::as_reference) {
+            Some(r) => *shared.entry(r.id).or_insert_with(|| takes_part(intent)),
+            None => takes_part(intent),
+        };
+        // Of several groups with one name, the last counts.
+        if has_part {
+            idle.remove(&key);
+        } else {
+            idle.insert(key);
         }
     }
-    out
+    idle
+}
+
+/// The entries of an array of groups, each object once: a few bytes name a
+/// group again, and reading it costs what it holds. They are told apart by
+/// number alone: under another generation the same object is read.
+pub(crate) fn distinct_entries(groups: &Object) -> impl Iterator<Item = &Object> {
+    let mut seen = HashSet::new();
+    groups
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(move |item| item.as_reference().is_none_or(|r| seen.insert(r.id)))
 }
 
 /// A group listed in /OCGs, /ON or /OFF: the key it is held under (its
 /// identity when `by_identity` and it is indirect, else its /Name) and its
 /// dictionary.
-fn group_entry(
-    item: &Object,
+fn group_entry<'a>(
+    item: &'a Object,
     doc: &PdfDocument,
     by_identity: bool,
-) -> Option<(String, HashMap<String, Object>)> {
-    let group = resolve_indirect(Some(item), doc)?;
-    let d = group.as_dict()?.clone();
-    if by_identity {
-        if let Some(r) = item.as_reference() {
-            return Some((group_key(r), d));
-        }
-    }
-    let name = group_name(&d)?;
-    Some((name, d))
+) -> Option<(String, Resolved<'a>)> {
+    let group = doc.resolve_shared(item).ok()?;
+    let dict = group.as_dict()?;
+    let key = match item.as_reference() {
+        Some(r) if by_identity => group_key(r),
+        _ => group_name(dict)?,
+    };
+    Some((key, group))
 }
 
 fn resolve_indirect(obj: Option<&Object>, doc: &PdfDocument) -> Option<Object> {
@@ -436,18 +483,15 @@ fn collect_ocg_name_set(
     let Some(resolved) = resolve_indirect(arr_obj, doc) else {
         return HashSet::new();
     };
-    let Some(arr) = resolved.as_array() else {
-        return HashSet::new();
-    };
     let mut keys = HashSet::new();
-    for item in arr {
-        let Some((key, dict)) = group_entry(item, doc, by_identity) else {
+    for item in distinct_entries(&resolved) {
+        let Some((key, group)) = group_entry(item, doc, by_identity) else {
             continue;
         };
         // A group held by identity is also held by name under its own
         // marker, for a direct dictionary that names it.
         if by_identity {
-            if let Some(name) = group_name(&dict) {
+            if let Some(name) = group.as_dict().and_then(group_name) {
                 keys.insert(unidentified_key(&name));
             }
         }
@@ -516,47 +560,50 @@ pub fn resolve_bdc_properties(
     resources: Option<&Object>,
     doc: Option<&PdfDocument>,
 ) -> Option<HashMap<String, Object>> {
-    resolve_bdc_properties_at(properties, resources, doc).map(|(d, _)| d)
+    let (properties, _) = resolve_bdc_properties_at(properties, resources, doc)?;
+    properties.as_dict().cloned()
 }
 
 /// [`resolve_bdc_properties`], also returning the reference the dictionary
 /// was found at when it is indirect, which is a group's identity.
 /// `properties` may also be a bare reference (an XObject's or annotation's
 /// /OC).
-fn resolve_bdc_properties_at(
-    properties: &Object,
-    resources: Option<&Object>,
+pub(crate) fn resolve_bdc_properties_at<'a>(
+    properties: &'a Object,
+    resources: Option<&'a Object>,
     doc: Option<&PdfDocument>,
-) -> Option<(HashMap<String, Object>, Option<ObjectRef>)> {
-    if let Some(dict) = properties.as_dict() {
-        return Some((dict.clone(), None));
+) -> Option<(Resolved<'a>, Option<ObjectRef>)> {
+    if properties.as_dict().is_some() {
+        return Some((Resolved::Borrowed(properties), None));
     }
+    let shared = |doc: &PdfDocument, r| {
+        let found = doc.load_object_shared(r).ok()?;
+        found.as_dict()?;
+        Some((Resolved::Shared(found), Some(r)))
+    };
     if let Some(r) = properties.as_reference() {
-        let d = doc?.load_object(r).ok()?.as_dict()?.clone();
-        return Some((d, Some(r)));
+        return shared(doc?, r);
     }
 
     let prop_name = properties.as_name()?;
     let resources = resources?;
     let doc = doc?;
-    let res_dict = if let Some(res_ref) = resources.as_reference() {
-        doc.load_object(res_ref).ok()?
-    } else {
-        resources.clone()
+    // Written in the resources, a property list is read where it is: a page
+    // may name it any number of times.
+    let lists = doc
+        .resolve_shared(resources)
+        .ok()?
+        .into_entry("Properties")?;
+    let lists = match lists.as_reference() {
+        Some(r) => Resolved::Shared(doc.load_object_shared(r).ok()?),
+        None => lists,
     };
-    let res_dict = res_dict.as_dict()?;
-    let properties_dict_obj = res_dict.get("Properties")?;
-    let properties_dict = if let Some(r) = properties_dict_obj.as_reference() {
-        doc.load_object(r).ok()?
-    } else {
-        properties_dict_obj.clone()
-    };
-    let properties_dict = properties_dict.as_dict()?;
-    let prop_obj = properties_dict.get(prop_name)?;
-    match prop_obj.as_reference() {
-        Some(r) => Some((doc.load_object(r).ok()?.as_dict()?.clone(), Some(r))),
-        None => Some((prop_obj.as_dict()?.clone(), None)),
+    let found = lists.into_entry(prop_name)?;
+    if let Some(r) = found.as_reference() {
+        return shared(doc, r);
     }
+    found.as_dict()?;
+    Some((found, None))
 }
 
 /// Collect the `/Name` strings of every OCG referenced by an OCMD `/OCGs` entry.
@@ -567,19 +614,19 @@ fn resolve_bdc_properties_at(
 fn collect_ocmd_ocg_names(
     ocgs_obj: &Object,
     doc: &PdfDocument,
-) -> Vec<(Option<ObjectRef>, HashMap<String, Object>)> {
-    // An indirect /OCGs may stand for the array as well as for one group.
-    let resolved = resolve_indirect(Some(ocgs_obj), doc);
-    let refs: Vec<&Object> = match resolved.as_ref().and_then(Object::as_array) {
-        Some(arr) => arr.iter().collect(),
-        None => vec![ocgs_obj],
+) -> Vec<(Option<ObjectRef>, std::sync::Arc<Object>)> {
+    let group = |obj: &Object| {
+        let found = doc.resolve_shared(obj).ok()?;
+        found.as_dict()?;
+        Some((obj.as_reference(), found.into_shared()))
     };
-    refs.into_iter()
-        .filter_map(|obj| {
-            let d = resolve_indirect(Some(obj), doc)?.as_dict()?.clone();
-            Some((obj.as_reference(), d))
-        })
-        .collect()
+    // An indirect /OCGs may stand for the array as well as for one group.
+    match doc.resolve_shared(ocgs_obj) {
+        Ok(list) if list.as_array().is_some() => {
+            distinct_entries(&list).filter_map(group).collect()
+        },
+        _ => group(ocgs_obj).into_iter().collect(),
+    }
 }
 
 /// Whether `dict` is an optional-content membership dictionary (`/OCMD`).
@@ -634,21 +681,23 @@ pub(crate) fn declared_page_element(
     /// A membership dictionary naming more groups than this is not read.
     const MAX_GROUPS: usize = 64;
     let doc = doc?;
-    let (dict, _) = resolve_bdc_properties_at(properties, resources, Some(doc))?;
-    if !is_membership_dictionary(&dict, doc) {
-        return page_element_of_group(&dict, doc);
+    let (found, _) = resolve_bdc_properties_at(properties, resources, Some(doc))?;
+    let dict = found.as_dict()?;
+    if !is_membership_dictionary(dict, doc) {
+        return page_element_of_group(dict, doc);
     }
-    let groups = resolve_indirect(dict.get("OCGs"), doc)?;
-    let items: Vec<Object> = match groups.as_array() {
-        Some(a) => a.iter().take(MAX_GROUPS + 1).cloned().collect(),
-        None => vec![dict.get("OCGs")?.clone()],
+    let listed = dict.get("OCGs")?;
+    let groups = doc.resolve_shared(listed).ok()?;
+    let items: Vec<&Object> = match groups.as_array() {
+        Some(_) => distinct_entries(&groups).take(MAX_GROUPS + 1).collect(),
+        None => vec![listed],
     };
     if items.is_empty() || items.len() > MAX_GROUPS {
         return None;
     }
     let mut kind = None;
-    for item in &items {
-        let group = resolve_indirect(Some(item), doc)?;
+    for item in items {
+        let group = doc.resolve_shared(item).ok()?;
         let this = page_element_of_group(group.as_dict()?, doc)?;
         if *kind.get_or_insert(this) != this {
             return None;
@@ -737,7 +786,7 @@ fn evaluate_visibility_expression(
         doc: &'a PdfDocument,
         excluded: &'a HashSet<String>,
         // Each referenced sub-expression's value, computed once.
-        known: std::collections::HashMap<crate::object::ObjectRef, bool>,
+        known: HashMap<u32, bool>,
         visited: usize,
         cut: bool,
     }
@@ -750,13 +799,13 @@ fn evaluate_visibility_expression(
         }
         let reference = expr.as_reference();
         if let Some(r) = reference {
-            if let Some(&v) = w.known.get(&r) {
+            if let Some(&v) = w.known.get(&r.id) {
                 return v;
             }
         }
         let value = eval_resolved(w, expr, reference, depth);
         if let Some(r) = reference {
-            w.known.insert(r, value);
+            w.known.insert(r.id, value);
         }
         value
     }
@@ -768,9 +817,8 @@ fn evaluate_visibility_expression(
         depth: u8,
     ) -> bool {
         // Resolve indirect references — operands may be direct OCG refs.
-        let resolved = match reference {
-            Some(r) => w.doc.load_object(r).unwrap_or_else(|_| expr.clone()),
-            None => expr.clone(),
+        let Ok(resolved) = w.doc.resolve_shared(expr) else {
+            return true;
         };
 
         // Leaf: an OCG dictionary. On iff it is not off.
@@ -802,7 +850,7 @@ fn evaluate_visibility_expression(
     let mut walk = Walk {
         doc,
         excluded,
-        known: std::collections::HashMap::new(),
+        known: HashMap::new(),
         visited: 0,
         cut: false,
     };
@@ -836,15 +884,17 @@ pub fn resolve_and_check_ocg_excluded(
     doc: Option<&PdfDocument>,
     excluded: &HashSet<String>,
 ) -> bool {
-    let (props_dict, at) = match resolve_bdc_properties_at(properties, resources, doc) {
-        Some(found) => found,
-        None => return false,
+    let Some((found, at)) = resolve_bdc_properties_at(properties, resources, doc) else {
+        return false;
+    };
+    let Some(props_dict) = found.as_dict() else {
+        return false;
     };
     // OCMD evaluation needs the document to resolve referenced OCG /Name fields,
     // but the inline-OCG case (Name in the props dict) does not. If we have no
     // doc, only the OCG-Name short-circuit inside check_ocg_excluded can fire.
     match doc {
-        Some(d) => check_ocg_excluded_at(&props_dict, at, d, excluded),
+        Some(d) => check_ocg_excluded_at(props_dict, at, d, excluded),
         None => {
             // Without a doc, only direct OCG checks (Name in props dict) are
             // possible — the OCMD path needs to resolve /OCGs refs.
@@ -900,12 +950,13 @@ pub fn annotation_is_excluded(
 /// visibility, so it is left out of the policy; with none left, the content
 /// is visible.
 fn ocmd_is_hidden(
-    groups: &[(Option<ObjectRef>, HashMap<String, Object>)],
+    groups: &[(Option<ObjectRef>, std::sync::Arc<Object>)],
     policy: OcmdPolicy,
     excluded: &HashSet<String>,
 ) -> bool {
     let groups: Vec<_> = groups
         .iter()
+        .filter_map(|(at, group)| Some((*at, group.as_dict()?)))
         .filter(|(at, group)| !takes_no_part(*at, group, excluded))
         .collect();
     if groups.is_empty() {
@@ -918,7 +969,7 @@ fn ocmd_is_hidden(
     let mut all_off = true;
 
     for (at, group) in groups {
-        let is_off = group_is_off(*at, group, excluded);
+        let is_off = group_is_off(at, group, excluded);
         if is_off {
             any_off = true;
             all_on = false;
@@ -1019,57 +1070,70 @@ impl PdfDocument {
         let Some(oc) = oc.as_dict() else {
             return Ok(None);
         };
+        let room = Allowance::of(MAX_LISTED_BYTES);
         let off = default_off_groups(self);
-        let groups = resolve_indirect(oc.get("OCGs"), self)
-            .and_then(|a| a.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
+        let listed = resolve_indirect(oc.get("OCGs"), self).unwrap_or(Object::Null);
+        let groups = distinct_entries(&listed)
             .filter_map(|item| {
                 let id = item.as_reference()?;
-                let dict = resolve_indirect(Some(item), self)?.as_dict()?.clone();
+                let group = self.load_object_shared(id).ok()?;
+                let dict = group.as_dict()?;
                 Some(OcGroup {
                     id,
-                    name: group_name(&dict).unwrap_or_default(),
-                    intents: intent_names(dict.get("Intent"), self),
+                    name: group_name(dict).unwrap_or_default(),
+                    intents: stated_intents_within(dict.get("Intent"), self, &room),
                     visible_by_default: !off.contains(&group_key(id)),
                 })
             })
             .collect();
         let config = |c: Option<&Object>| {
-            resolve_indirect(c, self)
-                .and_then(|c| c.as_dict().map(|d| read_config(d, self)))
-                .unwrap_or_else(|| read_config(&HashMap::new(), self))
+            resolve_within(c, self, &room)
+                .and_then(|c| c.as_dict().map(|d| read_config(d, self, &room)))
+                .unwrap_or_else(|| read_config(&HashMap::new(), self, &room))
         };
-        let configs = resolve_indirect(oc.get("Configs"), self)
-            .and_then(|a| a.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
+        let configs = resolve_within(oc.get("Configs"), self, &room)
+            .as_deref()
+            .and_then(Object::as_array)
+            .into_iter()
+            .flatten()
             .map(|c| config(Some(c)))
             .collect();
+        let default_config = config(oc.get("D"));
+        if room.is_spent() {
+            return Err(crate::error::Error::InvalidPdf(format!(
+                "the optional content properties name lists that come to more than \
+                 {MAX_LISTED_BYTES} bytes, each counted as often as it is named"
+            )));
+        }
         Ok(Some(OcProperties {
             groups,
-            default_config: config(oc.get("D")),
+            default_config,
             configs,
         }))
     }
 }
 
+/// The most bytes of lists and names [`PdfDocument::optional_content`] copies
+/// into its answer, each as often as it is named.
+const MAX_LISTED_BYTES: usize = if cfg!(test) { 16 << 20 } else { 256 << 20 };
+
 /// Read a configuration dictionary (Table 101), with its defaults.
-fn read_config(d: &HashMap<String, Object>, doc: &PdfDocument) -> OcConfig {
+fn read_config(d: &HashMap<String, Object>, doc: &PdfDocument, room: &Allowance) -> OcConfig {
     let refs = |o: Option<&Object>| -> Vec<ObjectRef> {
-        resolve_indirect(o, doc)
-            .and_then(|a| a.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
+        resolve_within(o, doc, room)
+            .as_deref()
+            .and_then(Object::as_array)
+            .into_iter()
+            .flatten()
             .filter_map(Object::as_reference)
             .collect()
     };
     let text = |k: &str| {
-        resolve_indirect(d.get(k), doc).and_then(|v| v.as_string().map(decode_pdf_text_string))
+        resolve_within(d.get(k), doc, room).and_then(|v| v.as_string().map(decode_pdf_text_string))
     };
     let name = |k: &str, default: &str| {
-        resolve_indirect(d.get(k), doc)
-            .as_ref()
+        resolve_within(d.get(k), doc, room)
+            .as_deref()
             .and_then(Object::as_name)
             .unwrap_or(default)
             .to_string()
@@ -1080,49 +1144,72 @@ fn read_config(d: &HashMap<String, Object>, doc: &PdfDocument) -> OcConfig {
         base_state: name("BaseState", "ON"),
         on: refs(d.get("ON")),
         off: refs(d.get("OFF")),
-        intent: intent_names(d.get("Intent"), doc),
-        order: resolve_indirect(d.get("Order"), doc)
-            .and_then(|o| o.as_array().map(|a| read_order(a, doc, 0)))
+        intent: stated_intents_within(d.get("Intent"), doc, room),
+        order: resolve_within(d.get("Order"), doc, room)
+            .and_then(|o| o.as_array().map(|a| read_order(a, doc, room, 0)))
             .unwrap_or_default(),
         list_mode: name("ListMode", "AllPages"),
-        rb_groups: resolve_indirect(d.get("RBGroups"), doc)
-            .and_then(|a| a.as_array().cloned())
-            .unwrap_or_default()
-            .iter()
+        rb_groups: resolve_within(d.get("RBGroups"), doc, room)
+            .as_deref()
+            .and_then(Object::as_array)
+            .into_iter()
+            .flatten()
             .map(|g| refs(Some(g)))
             .collect(),
         locked: refs(d.get("Locked")),
     }
 }
 
+/// The object `obj` stands for, its size taken from `room`; `None` when that
+/// is spent. A few bytes name a large array, and what is made of each use of
+/// it is a copy.
+fn resolve_within<'a>(
+    obj: Option<&'a Object>,
+    doc: &PdfDocument,
+    room: &Allowance,
+) -> Option<Resolved<'a>> {
+    let found = doc.resolve_shared(obj?).ok()?;
+    room.take_object(&found).then_some(found)
+}
+
 /// Read an /Order array: group references and nested lists, the latter
 /// labelled when their first element is a text string. Nesting is bounded.
-fn read_order(items: &[Object], doc: &PdfDocument, depth: usize) -> Vec<OcOrderItem> {
+fn read_order(
+    items: &[Object],
+    doc: &PdfDocument,
+    room: &Allowance,
+    depth: usize,
+) -> Vec<OcOrderItem> {
     if depth > 32 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for item in items {
         if let Some(r) = item.as_reference() {
-            match resolve_indirect(Some(item), doc) {
-                Some(Object::Array(nested)) => out.push(nested_order(&nested, doc, depth)),
+            match resolve_within(Some(item), doc, room).as_deref() {
+                Some(Object::Array(nested)) => out.push(nested_order(nested, doc, room, depth)),
                 _ => out.push(OcOrderItem::Group(r)),
             }
         } else if let Object::Array(nested) = item {
-            out.push(nested_order(nested, doc, depth));
+            out.push(nested_order(nested, doc, room, depth));
         }
     }
     out
 }
 
-fn nested_order(nested: &[Object], doc: &PdfDocument, depth: usize) -> OcOrderItem {
+fn nested_order(
+    nested: &[Object],
+    doc: &PdfDocument,
+    room: &Allowance,
+    depth: usize,
+) -> OcOrderItem {
     let (label, rest) = match nested.first() {
         Some(Object::String(s)) => (Some(decode_pdf_text_string(s)), &nested[1..]),
         _ => (None, nested),
     };
     OcOrderItem::Labeled {
         label,
-        items: read_order(rest, doc, depth + 1),
+        items: read_order(rest, doc, room, depth + 1),
     }
 }
 

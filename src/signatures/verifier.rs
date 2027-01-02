@@ -269,6 +269,11 @@ impl SignatureVerifier {
         if let Some(note) = note {
             result.messages.push(note.to_string());
         }
+        if !matches!(verdict, Ok(super::cms_verify::SignerVerify::Valid))
+            && signs_other_bytes(&result.signature_info, contents, &signed_bytes)
+        {
+            result.document_modified = true;
+        }
         match verdict {
             Ok(super::cms_verify::SignerVerify::Valid) => {
                 result.status = VerificationStatus::Valid;
@@ -415,6 +420,19 @@ fn verify_signer_by_sub_filter(
             (verify_document_timestamp(contents, signed_bytes), None)
         },
         _ => (super::cms_verify::verify_signer_detached(contents, signed_bytes), None),
+    }
+}
+
+/// Whether the signature that `contents` holds was made over other bytes than
+/// `signed_bytes`, as its own digest tells. A signature without a digest to compare, as an
+/// `adbe.x509.rsa_sha1` one, does not tell.
+#[cfg(feature = "signatures")]
+fn signs_other_bytes(info: &super::SignatureInfo, contents: &[u8], signed_bytes: &[u8]) -> bool {
+    match info.sub_filter {
+        Some(SignatureSubFilter::X509RsaSha1) => false,
+        Some(SignatureSubFilter::Rfc3161) => super::Timestamp::from_der(contents)
+            .is_ok_and(|token| token.imprint_matches(signed_bytes) == Some(false)),
+        _ => super::cms_verify::is_of_other_bytes(contents, signed_bytes),
     }
 }
 

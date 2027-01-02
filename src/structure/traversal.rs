@@ -1329,7 +1329,9 @@ fn has_content_on_page(elem: &StructElem, target_page: u32) -> bool {
 pub fn build_actualtext_index(struct_tree: &StructTreeRoot) -> ActualTextIndex {
     let mut idx = ActualTextIndex::new();
     for root in &struct_tree.root_elements {
-        walk_actualtext(root, None, &mut idx);
+        let mut contents = Vec::new();
+        contents_of(root, &mut contents);
+        walk_actualtext(root, None, &mut contents.iter(), &mut idx);
     }
     idx
 }
@@ -1359,7 +1361,13 @@ struct ActiveScope {
 /// For each element bearing `/ActualText` we pre-scan our own subtree
 /// to find the first Page-scoped page (so the across-pages emit-once
 /// rule still works), then walk children with our scope active.
-fn walk_actualtext(elem: &StructElem, inherited: Option<ActiveScope>, idx: &mut ActualTextIndex) {
+fn walk_actualtext(
+    elem: &StructElem,
+    inherited: Option<ActiveScope>,
+    contents: &mut std::slice::Iter<'_, Contents>,
+    idx: &mut ActualTextIndex,
+) {
+    let contents_here = contents.next().copied().unwrap_or_default();
     let own_text: Option<Arc<str>> = elem
         .actual_text
         .as_deref()
@@ -1376,10 +1384,10 @@ fn walk_actualtext(elem: &StructElem, inherited: Option<ActiveScope>, idx: &mut 
         //
         // When the subtree has no descendant MCR of any kind, drop
         // the scope: nothing to attach to.
-        if has_any_mcr(elem) {
+        if contents_here.has_any_mcr {
             Some(ActiveScope {
                 text,
-                first_page: first_page_in_subtree(elem),
+                first_page: contents_here.first_page,
             })
         } else {
             None
@@ -1429,7 +1437,7 @@ fn walk_actualtext(elem: &StructElem, inherited: Option<ActiveScope>, idx: &mut 
                 }
             },
             StructChild::StructElem(child_elem) => {
-                walk_actualtext(child_elem, scope.clone(), idx);
+                walk_actualtext(child_elem, scope.clone(), contents, idx);
             },
             StructChild::ObjectRef(_, _) | StructChild::ObjectReference { .. } => {
                 // Unresolved external reference — consistent with the
@@ -1439,44 +1447,35 @@ fn walk_actualtext(elem: &StructElem, inherited: Option<ActiveScope>, idx: &mut 
     }
 }
 
-/// Find the first Page-scoped page (in pre-order) on which any
-/// descendant MCR inside `elem`'s subtree sits. `None` when no
-/// descendant is Page-scoped (the subtree may still have Form- or
-/// Pattern-scoped descendants).
-fn first_page_in_subtree(elem: &StructElem) -> Option<u32> {
-    for child in &elem.children {
-        match child {
-            StructChild::MarkedContentRef { page, scope, .. } => {
-                if matches!(scope, crate::structure::McidScope::Page(_)) {
-                    return Some(*page);
-                }
-            },
-            StructChild::StructElem(c) => {
-                if let Some(p) = first_page_in_subtree(c) {
-                    return Some(p);
-                }
-            },
-            StructChild::ObjectRef(_, _) | StructChild::ObjectReference { .. } => {},
-        }
-    }
-    None
+/// What the marked content under an element is.
+#[derive(Clone, Copy, Default)]
+struct Contents {
+    /// Whether there is a `MarkedContentRef` of any scope.
+    has_any_mcr: bool,
+    /// The page of the first one of a page, in pre-order.
+    first_page: Option<u32>,
 }
 
-/// Returns true when `elem`'s subtree contains at least one
-/// `MarkedContentRef` of any scope.
-fn has_any_mcr(elem: &StructElem) -> bool {
+/// Add the contents of `elem` and of each element under it, in pre-order: each element
+/// is looked at once, however many elements with an `/ActualText` stand around it.
+fn contents_of(elem: &StructElem, all: &mut Vec<Contents>) -> Contents {
+    let place = all.len();
+    all.push(Contents::default());
+    let mut here = Contents::default();
     for child in &elem.children {
-        match child {
-            StructChild::MarkedContentRef { .. } => return true,
-            StructChild::StructElem(c) => {
-                if has_any_mcr(c) {
-                    return true;
-                }
+        let under = match child {
+            StructChild::MarkedContentRef { page, scope, .. } => Contents {
+                has_any_mcr: true,
+                first_page: matches!(scope, crate::structure::McidScope::Page(_)).then_some(*page),
             },
-            StructChild::ObjectRef(_, _) | StructChild::ObjectReference { .. } => {},
-        }
+            StructChild::StructElem(child) => contents_of(child, all),
+            StructChild::ObjectRef(_, _) | StructChild::ObjectReference { .. } => continue,
+        };
+        here.has_any_mcr |= under.has_any_mcr;
+        here.first_page = here.first_page.or(under.first_page);
     }
-    false
+    all[place] = here;
+    here
 }
 
 /// Extract all marked content IDs in reading order for a page.

@@ -451,9 +451,14 @@ impl CounterState {
 // Content evaluation
 // ─────────────────────────────────────────────────────────────────────
 
+/// Most bytes of text one `content:` declaration makes: each `attr()` in it
+/// stands for a whole attribute value.
+const MAX_CONTENT_BYTES: usize = 64 * 1024;
+
 /// Render a parsed `content:` list to the displayed string. The
 /// `attr_lookup` closure resolves `attr(name)` references against the
-/// host element.
+/// host element. At most `MAX_CONTENT_BYTES` of text are returned; what
+/// would follow is left out.
 pub fn evaluate_content(
     content: &[Content],
     state: &CounterState,
@@ -487,6 +492,14 @@ pub fn evaluate_content(
             // English defaults; the current implementation reads the `quotes` property.
             Content::OpenQuote => out.push('“'),
             Content::CloseQuote => out.push('”'),
+        }
+        if out.len() > MAX_CONTENT_BYTES {
+            out.truncate(crate::utils::safe_prefix(&out, MAX_CONTENT_BYTES).len());
+            crate::html_css::layout::taffy_style::warn_once(
+                "a content: declaration makes more text than is painted; the rest is left out"
+                    .into(),
+            );
+            break;
         }
     }
     out

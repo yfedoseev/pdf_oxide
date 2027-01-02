@@ -765,6 +765,7 @@ mod row_memo {
             text_rise,
             snap_shift,
             drawn_parts,
+            past_pen,
             rtl_draw_logical,
             visual_order,
             mirrored,
@@ -783,6 +784,11 @@ mod row_memo {
                 part.rect.height,
                 part.font_size,
             ] {
+                v.to_bits().hash(h);
+            }
+        }
+        for glyph in past_pen {
+            for v in [glyph.x, glyph.y, glyph.width, glyph.height] {
                 v.to_bits().hash(h);
             }
         }
@@ -1099,27 +1105,47 @@ fn rows_nearest(
             }
         }
         // The entries at value `v`, by row (the set's order within a value),
-        // into `out`; the cursor is left past them.
-        fn take_value(&mut self, v: f32, out: &mut Vec<PlacedAt>) {
+        // into `out`; the cursor is left past them. `false` when they are more
+        // than `FEW_AT_ONE_VALUE`, and some of them are not read.
+        fn take_value(&mut self, v: f32, out: &mut Vec<PlacedAt>) -> bool {
             out.clear();
             let at_v = |p: &&PlacedAt| p.0.total_cmp(&v) == Ordering::Equal;
             match self {
                 Cursor::Up(c) => {
                     while let Some(p) = c.next_if(at_v) {
                         out.push(*p);
+                        if out.len() > FEW_AT_ONE_VALUE {
+                            return false;
+                        }
                     }
                 },
                 Cursor::Down(c) => {
                     while let Some(p) = c.next_if(at_v) {
                         out.push(*p);
+                        if out.len() > FEW_AT_ONE_VALUE {
+                            return false;
+                        }
                     }
                     out.reverse();
                 },
+            }
+            true
+        }
+        // The cursor, set past every entry at value `v` of `set`.
+        fn past<'s>(&self, set: &'s std::collections::BTreeSet<PlacedAt>, v: f32) -> Cursor<'s> {
+            use std::ops::Bound::{Excluded, Unbounded};
+            match self {
+                Cursor::Up(_) => Cursor::Up(
+                    set.range((Excluded(PlacedAt(v, usize::MAX, usize::MAX)), Unbounded))
+                        .peekable(),
+                ),
+                Cursor::Down(_) => Cursor::Down(set.range(..PlacedAt(v, 0, 0)).rev().peekable()),
             }
         }
     }
     // A frontier: one set, one direction, and the value it reads next.
     struct Frontier<'a> {
+        set: &'a std::collections::BTreeSet<PlacedAt>,
         at: f32,
         lo: f32,
         hi: f32,
@@ -1147,6 +1173,7 @@ fn rows_nearest(
         for mut cursor in [up, down] {
             let next = cursor.peek().filter(|&v| in_reach(v, lo, hi));
             frontiers.push(Frontier {
+                set,
                 at,
                 lo,
                 hi,
@@ -1177,9 +1204,18 @@ fn rows_nearest(
         if prunable && best.is_some_and(|(d, _)| delta > d) {
             break;
         }
-        f.cursor.take_value(v, &mut entries);
+        // Thousands of runs may be drawn at one place, and the first row there is
+        // most often the only one looked at: the others are passed over.
+        let (few, many) = if f.cursor.take_value(v, &mut entries) {
+            (Some(entries.iter()), None)
+        } else {
+            crate::work::add(crate::work::Work::RowSeeks, 2);
+            f.cursor = f.cursor.past(f.set, v);
+            let all = PlacedAt(v, 0, 0)..=PlacedAt(v, usize::MAX, usize::MAX);
+            (None, Some(f.set.range(all)))
+        };
         f.next = f.cursor.peek().filter(|&w| in_reach(w, f.lo, f.hi));
-        for p in &entries {
+        for p in few.into_iter().flatten().chain(many.into_iter().flatten()) {
             crate::work::add(crate::work::Work::RowsGathered, 1);
             let r = p.2;
             // With the best as it stands: a row found earlier in this
@@ -1201,6 +1237,10 @@ fn rows_nearest(
         }
     }
 }
+
+/// The entries of one value that [`rows_nearest`] gathers; where there are more, they are
+/// sought and read one by one.
+const FEW_AT_ONE_VALUE: usize = 16;
 
 /// Work counter for the row-snapping tests: the members of every candidate
 /// row a run is measured against.
@@ -1238,7 +1278,12 @@ impl Ord for PlacedAt {
 
 /// Placed runs' ends by size group: the group's largest size and its
 /// members ordered by where each run's advance ends.
-type EndsBySize = std::collections::BTreeMap<i32, (f32, std::collections::BTreeSet<PlacedAt>)>;
+///
+/// Each group holds its ends by band of the baseline their row was seeded at, which is where
+/// a row in the window of a run is looked for: on a tall page whose lines start at the same
+/// few places, every row has an end at the start of every run.
+type EndsBySize = std::collections::BTreeMap<i32, (f32, EndsByBand)>;
+type EndsByBand = std::collections::BTreeMap<i64, std::collections::BTreeSet<PlacedAt>>;
 
 fn snap_rows_impl(
     all_spans: &[crate::model::TextSpan],
@@ -1517,12 +1562,16 @@ fn snap_rows_impl(
             && s.bbox.x.is_finite()
             && s.bbox.width.is_finite()
     };
-    // Adds the end of run `i` of row `r` to a set of ends by size group.
-    let enter_end = |ends_by: &mut EndsBySize, i: usize, r: usize| {
+    // No run's window is higher than twice this, so it meets three bands at most. (`as`
+    // takes a baseline past every band to the last, and none is asked for where it is NaN.)
+    let band_height = ROW_BAND_TOLERANCE_PT + 2.0 * h_max;
+    let seed_band = |base: f32| (base / band_height).floor() as i64;
+    // Adds the end of run `i` of row `r`, seeded at `seed`, to a set of ends by size group.
+    let enter_end = |ends_by: &mut EndsBySize, i: usize, r: usize, seed: f32| {
         let s = &all_spans[i];
         let group = ends_by
             .entry(size_group(s.font_size))
-            .or_insert((1.0, std::collections::BTreeSet::new()));
+            .or_insert((1.0, EndsByBand::new()));
         if !s.font_size.is_nan() {
             group.0 = group.0.max(s.font_size);
         }
@@ -1530,14 +1579,18 @@ fn snap_rows_impl(
         // the end and the row), so a row's ends at one place are one entry:
         // runs stacked at one point no longer read as many entries as runs.
         let run = if keep_every_end() { i } else { 0 };
-        group.1.insert(PlacedAt(s.bbox.x + s.bbox.width, run, r));
+        group.1.entry(seed_band(seed)).or_default().insert(PlacedAt(
+            s.bbox.x + s.bbox.width,
+            run,
+            r,
+        ));
     };
     let place = |by_base: &mut std::collections::BTreeSet<PlacedAt>,
                  by_top: &mut std::collections::BTreeSet<PlacedAt>,
                  by_end: &mut Option<EndsBySize>,
                  by_end_able: &mut EndsBySize,
                  i: usize,
-                 r: usize,
+                 (r, seed): (usize, f32),
                  new_edges: bool,
                  continuable: bool| {
         if new_edges {
@@ -1547,10 +1600,10 @@ fn snap_rows_impl(
         }
         if let Some(by_end) = by_end {
             crate::work::add(crate::work::Work::EndEntries, 1);
-            enter_end(by_end, i, r);
+            enter_end(by_end, i, r, seed);
         }
         if continuable && end_can_continue(i) {
-            enter_end(by_end_able, i, r);
+            enter_end(by_end_able, i, r, seed);
         }
     };
     // A little wider than the tests it stands for, so that rounding at
@@ -1984,6 +2037,19 @@ fn snap_rows_impl(
             }
             let x_i = all_spans[i].bbox.x;
             let size_i = all_spans[i].font_size;
+            // The rows with an end near `x_i`, of those that can be in the window.
+            let bands = if full_gathering() {
+                Some((i64::MIN, i64::MAX))
+            } else {
+                (lo_b <= hi_b).then(|| (seed_band(lo_b), seed_band(hi_b)))
+            };
+            let ends_near =
+                |ends: &EndsByBand, reach: f32, near: &mut Vec<usize>, seen: &mut [u32]| {
+                    let Some((first, last)) = bands else { return };
+                    for ends in ends.range(first..=last).map(|(_, ends)| ends) {
+                        rows_near(ends, x_i, reach, near, seen, lookup);
+                    }
+                };
             // The ends a script row of `i` can be found by. A row reached only
             // by its ends is farther than the baseline and top lookups reach,
             // so it changes the outcome only as the row `i` continues as a
@@ -2010,14 +2076,14 @@ fn snap_rows_impl(
                             for (r, ms) in members.iter().enumerate() {
                                 for &m in ms {
                                     crate::work::add(crate::work::Work::EndEntries, 1);
-                                    enter_end(&mut built, m, r);
+                                    enter_end(&mut built, m, r, seed_base[r]);
                                 }
                             }
                             built
                         });
                         for (largest, ends) in by_end.values() {
                             let reach = 0.15 * size_i.max(*largest).max(1.0);
-                            rows_near(ends, x_i, reach, &mut reachable, &mut row_seen, lookup);
+                            ends_near(ends, reach, &mut reachable, &mut row_seen);
                         }
                     } else if end_can_continue(i) {
                         for (largest, ends) in by_end_able.values() {
@@ -2025,11 +2091,11 @@ fn snap_rows_impl(
                                 continue;
                             }
                             let reach = 0.15 * size_i.max(*largest).max(1.0);
-                            rows_near(ends, x_i, reach, &mut reachable, &mut row_seen, lookup);
+                            ends_near(ends, reach, &mut reachable, &mut row_seen);
                         }
                         for (largest, ends) in by_end_scripts.values() {
                             let reach = 0.15 * size_i.max(*largest).max(1.0);
-                            rows_near(ends, x_i, reach, &mut reachable, &mut row_seen, lookup);
+                            ends_near(ends, reach, &mut reachable, &mut row_seen);
                         }
                     }
                 }
@@ -2508,7 +2574,7 @@ fn snap_rows_impl(
                         &mut by_end,
                         &mut by_end_able,
                         i,
-                        r,
+                        (r, seed_base[r]),
                         new_edges,
                         true,
                     );
@@ -2517,7 +2583,7 @@ fn snap_rows_impl(
                         placed_as_script.insert(i);
                         row_has_script[r] = true;
                         if end_can_continue(i) {
-                            enter_end(&mut by_end_scripts, i, r);
+                            enter_end(&mut by_end_scripts, i, r, seed_base[r]);
                         }
                     }
                 },
@@ -2536,7 +2602,7 @@ fn snap_rows_impl(
                         &mut by_end,
                         &mut by_end_able,
                         i,
-                        r,
+                        (r, base_i),
                         true,
                         !row_in_reach,
                     );

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::document::PdfDocument;
 use crate::object::{Object, ObjectRef};
 
-use super::resources::{resolve, resolve_dict, ResourceWalk, SharedDict};
+use super::resources::{resolve, resolve_dict, ListsSeen, ResourceWalk, SharedDict};
 
 type Dict = HashMap<String, Object>;
 
@@ -46,7 +46,11 @@ fn drawn_names(walk: &ResourceWalk) -> Option<HashSet<&str>> {
         return None;
     }
     let mut names = HashSet::new();
+    let mut read = HashSet::new();
     for content in walk.scopes.iter().flat_map(|s| &s.content) {
+        if !read.insert(Arc::as_ptr(content)) {
+            continue;
+        }
         // Content that does not parse is reported by `postscript_uses`; then
         // every XObject counts as drawn.
         if content.unparsed.is_some() {
@@ -65,7 +69,11 @@ pub(crate) fn xobjects(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<XObjectUse
     let mut seen: HashSet<ObjectRef> = HashSet::new();
     let mut out = Vec::new();
     let drawn = drawn_names(walk);
+    let mut lists = ListsSeen::default();
     for scope in &walk.scopes {
+        if !lists.is_new(&scope.resources, "XObject") {
+            continue;
+        }
         for (name, obj) in category(doc, &scope.resources, "XObject") {
             if drawn.as_ref().is_some_and(|d| !d.contains(name.as_str())) {
                 continue;
@@ -99,7 +107,11 @@ pub(crate) fn xobjects(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<XObjectUse
 pub(crate) fn ext_gstates(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<(String, SharedDict)> {
     let mut seen: HashSet<ObjectRef> = HashSet::new();
     let mut out = Vec::new();
+    let mut lists = ListsSeen::default();
     for scope in &walk.scopes {
+        if !lists.is_new(&scope.resources, "ExtGState") {
+            continue;
+        }
         for (name, obj) in category(doc, &scope.resources, "ExtGState") {
             if let Object::Reference(r) = obj {
                 if !seen.insert(r) {
@@ -120,11 +132,19 @@ pub(crate) fn ext_gstates(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<(String
 /// name, its parts references.
 pub(crate) fn colour_spaces(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<(String, Object)> {
     let mut out = Vec::new();
+    let mut lists = ListsSeen::default();
     for scope in &walk.scopes {
-        for (name, cs) in category(doc, &scope.resources, "ColorSpace") {
+        let mut category = |name: &'static str| {
+            if lists.is_new(&scope.resources, name) {
+                category(doc, &scope.resources, name)
+            } else {
+                Vec::new()
+            }
+        };
+        for (name, cs) in category("ColorSpace") {
             out.push((format!("{} / colour space {name}", scope.location), cs));
         }
-        for (name, obj) in category(doc, &scope.resources, "XObject") {
+        for (name, obj) in category("XObject") {
             if let Some(d) = resolve_dict(doc, &obj) {
                 if d.get("Subtype").and_then(Object::as_name) == Some("Image") {
                     if let Some(cs) = d.get("ColorSpace") {
@@ -140,12 +160,12 @@ pub(crate) fn colour_spaces(doc: &PdfDocument, walk: &ResourceWalk) -> Vec<(Stri
                 }
             }
         }
-        for (name, obj) in category(doc, &scope.resources, "Shading") {
+        for (name, obj) in category("Shading") {
             if let Some(cs) = resolve_dict(doc, &obj).and_then(|d| d.get("ColorSpace").cloned()) {
                 out.push((format!("{} / shading {name}", scope.location), cs));
             }
         }
-        for (name, obj) in category(doc, &scope.resources, "Pattern") {
+        for (name, obj) in category("Pattern") {
             let shading = resolve_dict(doc, &obj)
                 .and_then(|p| p.get("Shading").cloned())
                 .and_then(|s| resolve_dict(doc, &s));
@@ -184,8 +204,8 @@ pub(crate) fn icc_profiles_of(
                 }
                 // A profile that does not load is passed on as Null, for the
                 // check to report rather than skip.
-                match resolve(doc, stream) {
-                    Some(s) if matches!(*s, Object::Stream { .. }) => out.push(s),
+                match doc.resolve_in_the_clear(stream) {
+                    Ok(s) if matches!(*s, Object::Stream { .. }) => out.push(s.into_shared()),
                     _ => out.push(Arc::new(Object::Null)),
                 }
             }
@@ -408,7 +428,11 @@ pub(crate) fn fonts(doc: &PdfDocument, walk: &ResourceWalk) -> (Vec<FontUse>, Ve
     let mut seen: HashSet<ObjectRef> = HashSet::new();
     let mut out = Vec::new();
     let mut unreadable = Vec::new();
+    let mut lists = ListsSeen::default();
     for scope in &walk.scopes {
+        if !lists.is_new(&scope.resources, "Font") {
+            continue;
+        }
         for (name, obj) in category(doc, &scope.resources, "Font") {
             if let Object::Reference(r) = obj {
                 if !seen.insert(r) {

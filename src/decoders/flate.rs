@@ -47,15 +47,17 @@ fn with_inflate_state<T>(zlib_header: bool, f: impl FnOnce(&mut Decompress) -> T
 /// `DeflateDecoder::new(slice)`, without the reader's 32 KB input buffer.
 ///
 /// The input is offered in the blocks that buffer would hold: the rest of
-/// the current 32 KB block, a new one only once it is used up. On a damaged
-/// stream that decides what is kept: a call that meets the damage returns an
-/// error and the output it produced is dropped, so the blocks decoded before
-/// it must have been returned already, as they are through flate2's reader.
+/// the current 32 KB block, a new one only once it is used up. Unlike that
+/// reader it also hands out what the call that met the damage had decoded
+/// before it: a stream whose checksum is wrong is there to its last byte, and
+/// a reader that drops its end would call text removed that others still show.
 struct SliceInflate<'a, 'd> {
     input: &'a [u8],
     /// End of the current block within `input`.
     block_end: usize,
     state: &'d mut Decompress,
+    /// Whether the damage was met, and the output before it returned.
+    is_damaged: bool,
 }
 
 /// The input buffer of flate2's reader, whose blocks [`SliceInflate`] keeps.
@@ -63,6 +65,11 @@ const READER_BLOCK: usize = 32 * 1024;
 
 impl Read for SliceInflate<'_, '_> {
     fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        let damaged =
+            || std::io::Error::new(std::io::ErrorKind::InvalidInput, "corrupt deflate stream");
+        if self.is_damaged {
+            return Err(damaged());
+        }
         loop {
             if self.block_end == 0 {
                 self.block_end = self.input.len().min(READER_BLOCK);
@@ -91,12 +98,11 @@ impl Read for SliceInflate<'_, '_> {
                     ));
                 },
                 Ok(Status::Ok | Status::BufError | Status::StreamEnd) => return Ok(read),
-                Err(..) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "corrupt deflate stream",
-                    ))
+                Err(..) if read > 0 => {
+                    self.is_damaged = true;
+                    return Ok(read);
                 },
+                Err(..) => return Err(damaged()),
             }
         }
     }
@@ -121,14 +127,17 @@ fn inflate_into(
     limit: u64,
     output: &mut Vec<u8>,
 ) -> (std::io::Result<usize>, u64) {
+    let before = output.len();
     with_inflate_state(zlib_header, |state| {
         let read = SliceInflate {
             input,
             block_end: 0,
             state: &mut *state,
+            is_damaged: false,
         }
         .take(limit)
         .read_to_end(output);
+        super::note_decoded((output.len() - before) as u64);
         (read, state.total_in())
     })
 }
@@ -196,6 +205,7 @@ pub(crate) fn decompression_limit() -> u64 {
 
 /// The error a filter returns when its output reaches `limit`.
 pub(crate) fn limit_reached(filter: &str, limit: u64) -> Error {
+    super::note_decoded(limit);
     Error::Decode(format!(
         "{filter} output reached the {} MB safety limit; stream may be a \
          decompression bomb or an unusually large image",
@@ -269,13 +279,204 @@ fn looks_like_real_stream(output: &[u8]) -> bool {
 #[inline]
 fn check_limit(output: &[u8], limit: u64) -> Result<()> {
     if output.len() as u64 >= limit {
-        return Err(Error::Decode(format!(
-            "FlateDecode output reached the {} MB safety limit; \
-             stream may be a flate bomb or an unusually large image",
-            limit / (1024 * 1024)
-        )));
+        return Err(limit_error(limit));
     }
     Ok(())
+}
+
+fn limit_error(limit: u64) -> Error {
+    Error::Decode(format!(
+        "FlateDecode output reached the {} MB safety limit; \
+         stream may be a flate bomb or an unusually large image",
+        limit / (1024 * 1024)
+    ))
+}
+
+/// Whether `input` begins with the two bytes of a zlib header (RFC 1950 §2.2)
+/// that asks for no preset dictionary, which a PDF has no place for.
+fn has_zlib_header(input: &[u8]) -> bool {
+    let &[method, flags, ..] = input else {
+        return false;
+    };
+    let is_checked = u16::from_be_bytes([method, flags]).is_multiple_of(31);
+    method & 0x0F == 8 && is_checked && flags & 0x20 == 0
+}
+
+/// What the attempts at reading one damaged stream may cost together: as much
+/// output as a whole stream may have, and no more input than the stream holds,
+/// past which one attempt is ended but no other begun.
+struct Attempts {
+    input_left: u64,
+    output_left: u64,
+    limit: u64,
+}
+
+impl Attempts {
+    /// Most attempts fail within a few bytes: short streams may be read over.
+    const LEAST_INPUT: u64 = 64 * 1024;
+
+    fn new(input: &[u8], limit: u64) -> Self {
+        Self {
+            input_left: (input.len() as u64).max(Self::LEAST_INPUT),
+            output_left: limit,
+            limit,
+        }
+    }
+
+    /// [`inflate_into`] the emptied `output`.
+    fn inflate(
+        &mut self,
+        input: &[u8],
+        zlib_header: bool,
+        output: &mut Vec<u8>,
+    ) -> Result<std::io::Result<usize>> {
+        output.clear();
+        if self.input_left == 0 {
+            return Ok(Err(std::io::Error::other("no more attempts")));
+        }
+        let (read, consumed) = inflate_into(input, zlib_header, self.output_left, output);
+        if output.len() as u64 >= self.output_left {
+            return Err(limit_error(self.limit));
+        }
+        self.output_left -= output.len() as u64;
+        self.input_left = self.input_left.saturating_sub(consumed);
+        Ok(read)
+    }
+}
+
+/// Whether `output` has one of the operators that show or place text.
+fn has_text_operators(output: &[u8]) -> bool {
+    let operators: [&[u8]; 6] = [b"BT", b"ET", b"Tj", b"TJ", b"Tm", b"Td"];
+    output.windows(2).any(|pair| operators.contains(&pair))
+}
+
+/// What can be read of a stream that is no zlib stream, for the `zlib` reason.
+///
+/// Where its header is one, the data begins after it and nowhere else: bytes
+/// read from another place are not what other readers show.
+fn recover(input: &[u8], zlib: &std::io::Error, limit: u64) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut attempts = Attempts::new(input, limit);
+    let has_header = has_zlib_header(input);
+
+    // Raw deflate: without a zlib header, or with what follows it.
+    log::info!("Zlib decode failed, trying raw deflate");
+    let from = if has_header { 2 } else { 0 };
+    let deflate = match attempts.inflate(&input[from..], false, &mut output)? {
+        Ok(_) if has_header => {
+            report_recovery(format!(
+                "the zlib data is damaged ({zlib}); read as raw deflate after its two header \
+                 bytes, {} bytes",
+                output.len()
+            ));
+            return Ok(output);
+        },
+        Ok(_) => {
+            report_recovery(format!(
+                "the stream has no valid zlib header ({zlib}); read as raw deflate, {} bytes",
+                output.len()
+            ));
+            return Ok(output);
+        },
+        Err(e) => e,
+    };
+    if !output.is_empty() && (is_truncation(&deflate) || looks_like_real_stream(&output)) {
+        report_partial_recovery(format!(
+            "Raw deflate partial recovery: extracted {} bytes before error",
+            output.len()
+        ));
+        return Ok(output);
+    }
+
+    // The two bytes of a header that is damaged itself.
+    if !has_header && input.len() > 2 {
+        log::info!("Trying deflate after skipping potential corrupt zlib header");
+        let read = attempts.inflate(&input[2..], false, &mut output)?;
+        if read.is_ok() {
+            report_recovery(format!(
+                "the zlib header is damaged ({zlib}); read as raw deflate after its two header \
+                 bytes, {} bytes",
+                output.len()
+            ));
+            return Ok(output);
+        }
+        if looks_like_real_stream(&output) {
+            report_partial_recovery(format!(
+                "Deflate with header skip partial recovery: {} bytes",
+                output.len()
+            ));
+            return Ok(output);
+        }
+    }
+
+    // A header that names another compression method than deflate, 8.
+    if let [first, _, ..] = *input {
+        let method = first & 0x0F;
+        if method != 8 {
+            log::info!("Trying method 8 in place of {method} in header byte 0x{first:02x}");
+            let mut corrected = input.to_vec();
+            corrected[0] = (first & 0xF0) | 0x08;
+            let read = attempts.inflate(&corrected, true, &mut output)?;
+            if read.is_ok() && !output.is_empty() {
+                report_recovery(format!(
+                    "the zlib header names compression method {method} (byte 0x{first:02x}); read \
+                     as deflate, method 8, {} bytes",
+                    output.len()
+                ));
+                return Ok(output);
+            }
+            if read.is_err() && looks_like_real_stream(&output) {
+                report_partial_recovery(format!(
+                    "Header correction partial recovery: {} bytes",
+                    output.len()
+                ));
+                return Ok(output);
+            }
+        }
+    }
+
+    // Data that begins a few bytes further on, which then must show text.
+    let offsets = if has_header { 0 } else { input.len().min(20) };
+    for offset in (1..offsets).filter(|offset| *offset != 2) {
+        let read = attempts.inflate(&input[offset..], false, &mut output)?;
+        if !has_text_operators(&output) {
+            continue;
+        }
+        if read.is_ok() {
+            report_recovery(format!(
+                "no zlib or deflate data at the start of the stream ({zlib}); read as raw deflate \
+                 from byte {offset}, {} bytes",
+                output.len()
+            ));
+        } else {
+            report_partial_recovery(format!(
+                "Brute-force partial recovery at offset {offset}: {} bytes (validated PDF content)",
+                output.len()
+            ));
+        }
+        return Ok(output);
+    }
+
+    // The stream's bytes themselves are never given for its content: a stream with
+    // this filter shall be compressed with it (§7.3.8.2).
+    log::error!("All FlateDecode recovery strategies failed. Zlib: {zlib}, Deflate: {deflate}");
+    // What reads the stream loses its content; say so where a caller reads warnings.
+    crate::extractors::warnings::push_global_warning(crate::extractors::warnings::Warning {
+        category: crate::extractors::warnings::WarningCategory::ContentSkipped,
+        page: None,
+        message: format!(
+            "FlateDecode stream of {} bytes could not be decoded (zlib: {zlib}; deflate: \
+             {deflate}); its content is lost",
+            input.len()
+        ),
+        spec_section: Some("7.4.4"),
+    });
+    Err(Error::Decode(format!(
+        "FlateDecode decompression failed: stream is labeled as compressed but all decompression attempts failed. \
+        This violates PDF Spec ISO 32000-1:2008, Section 7.3.8.2. \
+        Zlib error: {zlib}, Deflate error: {deflate}. Compressed size: {} bytes.",
+        input.len()
+    )))
 }
 
 /// FlateDecode filter implementation.
@@ -317,11 +518,6 @@ impl StreamDecoder for FlateDecoder {
             return Ok(Vec::new());
         }
 
-        // Grown from empty, as flate2's reader grows it: how much a read is
-        // offered decides what a damaged stream keeps, since the read that
-        // meets the damage drops what it produced. A presized buffer offered
-        // the first read room for the whole guess and a damaged page lost
-        // the text recovered before the damage.
         let mut output = Vec::new();
 
         // Try to read all data with standard zlib
@@ -370,37 +566,22 @@ impl StreamDecoder for FlateDecoder {
                     // mappings that were sitting in the file unused.
                     //
                     // Raw deflate over the same bytes, with the two header
-                    // bytes skipped, has no checksum to disagree with and
-                    // recovers all 480. Trying it HERE rather than relying on
-                    // the strategy below it is deliberate: the early return was
-                    // the whole defect, and moving it would change which
-                    // recovery every other malformed stream gets.
-                    // This only ever replaces the partial with a STRICTLY
-                    // LONGER buffer that passes the same plausibility test, so
-                    // a stream that this path already handled keeps its answer.
-                    //
-                    // §7.4.4 defers the Flate parameters to the zlib format and
-                    // says nothing about a stream whose payload survives and
-                    // whose trailer does not; every other engine in the panel
-                    // reads this file.
-                    if input.len() > 2 {
-                        let mut whole = Vec::new();
-                        let _ = inflate_into(
-                            &input[2..],
-                            false,
-                            self.max_decompressed_bytes,
-                            &mut whole,
-                        );
-                        if whole.len() > output.len() && looks_like_real_stream(&whole) {
-                            check_limit(&whole, self.max_decompressed_bytes)?;
-                            report_recovery(format!(
-                                "the zlib trailer is damaged ({e}); raw deflate recovered {} bytes \
-                                 where zlib stopped at {}",
-                                whole.len(),
-                                output.len()
-                            ));
-                            return Ok(whole);
-                        }
+                    // bytes skipped, has no checksum to disagree with (§7.4.4
+                    // defers to the zlib format and says nothing of a stream
+                    // whose payload survives and whose trailer does not). It is
+                    // the answer when it comes to the end of the data.
+                    let mut whole = Vec::new();
+                    let data = input.get(2..).unwrap_or_default();
+                    let (read, _) =
+                        inflate_into(data, false, self.max_decompressed_bytes, &mut whole);
+                    if read.is_ok() && whole.len() >= output.len() {
+                        check_limit(&whole, self.max_decompressed_bytes)?;
+                        report_recovery(format!(
+                            "the zlib trailer is damaged ({e}); raw deflate reads its {} bytes \
+                             to the end",
+                            whole.len()
+                        ));
+                        return Ok(whole);
                     }
                     report_partial_recovery(format!(
                         "FlateDecode partial recovery: extracted {} bytes before corruption: {}",
@@ -410,247 +591,7 @@ impl StreamDecoder for FlateDecoder {
                     return Ok(output);
                 }
 
-                // Strategy 2: Try raw deflate (no zlib wrapper)
-                // Some PDFs have corrupt zlib headers but valid deflate data
-                log::info!("Zlib decode failed, trying raw deflate");
-                output.clear();
-                match inflate_into(input, false, self.max_decompressed_bytes, &mut output).0 {
-                    Ok(_) => {
-                        check_limit(&output, self.max_decompressed_bytes)?;
-                        report_recovery(format!(
-                            "the stream has no valid zlib header ({e}); read as raw deflate, {} bytes",
-                            output.len()
-                        ));
-                        Ok(output)
-                    },
-                    Err(deflate_err) => {
-                        if !output.is_empty()
-                            && (is_truncation(&deflate_err) || looks_like_real_stream(&output))
-                        {
-                            check_limit(&output, self.max_decompressed_bytes)?;
-                            report_partial_recovery(format!(
-                                "Raw deflate partial recovery: extracted {} bytes before error",
-                                output.len()
-                            ));
-                            return Ok(output);
-                        }
-
-                        // Strategy 3: Try skipping zlib header (2 bytes) and reading deflate
-                        if input.len() > 2 {
-                            log::info!(
-                                "Trying deflate after skipping potential corrupt zlib header"
-                            );
-                            output.clear();
-                            match inflate_into(
-                                &input[2..],
-                                false,
-                                self.max_decompressed_bytes,
-                                &mut output,
-                            )
-                            .0
-                            {
-                                Ok(_) => {
-                                    check_limit(&output, self.max_decompressed_bytes)?;
-                                    report_recovery(format!(
-                                        "the zlib header is damaged ({e}); read as raw deflate \
-                                         after its two header bytes, {} bytes",
-                                        output.len()
-                                    ));
-                                    return Ok(output);
-                                },
-                                Err(_) => {
-                                    if !output.is_empty() && looks_like_real_stream(&output) {
-                                        check_limit(&output, self.max_decompressed_bytes)?;
-                                        report_partial_recovery(format!(
-                                            "Deflate with header skip partial recovery: {} bytes",
-                                            output.len()
-                                        ));
-                                        return Ok(output);
-                                    }
-                                },
-                            }
-                        }
-
-                        // Strategy 4: Try fixing corrupt zlib header byte
-                        // If first byte has invalid compression method, replace with 0x78 (standard deflate)
-                        if input.len() >= 2 {
-                            let first_byte = input[0];
-                            let compression_method = first_byte & 0x0F;
-                            if compression_method != 8 {
-                                log::info!(
-                                    "Detected invalid compression method {} in header byte 0x{:02x}, trying with corrected header",
-                                    compression_method,
-                                    first_byte
-                                );
-                                // Create new buffer with corrected header
-                                let mut corrected = input.to_vec();
-                                // Replace CM bits (0-3) with 8 (deflate), keep CINFO bits (4-7)
-                                corrected[0] = (first_byte & 0xF0) | 0x08;
-
-                                output.clear();
-                                match inflate_into(
-                                    &corrected,
-                                    true,
-                                    self.max_decompressed_bytes,
-                                    &mut output,
-                                )
-                                .0
-                                {
-                                    Ok(_) if !output.is_empty() => {
-                                        check_limit(&output, self.max_decompressed_bytes)?;
-                                        report_recovery(format!(
-                                            "the zlib header names compression method {} \
-                                             (byte 0x{:02x}); read as deflate, method 8, {} bytes",
-                                            compression_method,
-                                            first_byte,
-                                            output.len()
-                                        ));
-                                        return Ok(output);
-                                    },
-                                    Err(_)
-                                        if !output.is_empty()
-                                            && looks_like_real_stream(&output) =>
-                                    {
-                                        check_limit(&output, self.max_decompressed_bytes)?;
-                                        report_partial_recovery(format!(
-                                            "Header correction partial recovery: {} bytes",
-                                            output.len()
-                                        ));
-                                        return Ok(output);
-                                    },
-                                    _ => {
-                                        log::info!("Header correction failed");
-                                    },
-                                }
-                            }
-                        }
-
-                        // Strategy 5: Brute-force scan for valid deflate data
-                        // Try starting deflate decompression from offsets 0-20
-                        // BUT validate the output contains valid PDF operators
-                        log::info!("Trying brute-force scan for valid deflate data");
-                        let max_offset = std::cmp::min(20, input.len());
-                        for offset in 0..max_offset {
-                            if offset == 0 || offset == 2 {
-                                continue; // Already tried these
-                            }
-
-                            output.clear();
-                            match inflate_into(
-                                &input[offset..],
-                                false,
-                                self.max_decompressed_bytes,
-                                &mut output,
-                            )
-                            .0
-                            {
-                                Ok(_) if !output.is_empty() => {
-                                    check_limit(&output, self.max_decompressed_bytes)?;
-                                    // Validate output quality - check for PDF operators
-                                    let decoded_str = String::from_utf8_lossy(&output);
-                                    let has_pdf_operators = decoded_str.contains("BT")
-                                        || decoded_str.contains("ET")
-                                        || decoded_str.contains("Tj")
-                                        || decoded_str.contains("TJ")
-                                        || decoded_str.contains("Tm")
-                                        || decoded_str.contains("Td");
-
-                                    if has_pdf_operators {
-                                        report_recovery(format!(
-                                            "no zlib or deflate data at the start of the stream \
-                                             ({e}); read as raw deflate from byte {}, {} bytes",
-                                            offset,
-                                            output.len()
-                                        ));
-                                        return Ok(output);
-                                    } else {
-                                        log::info!(
-                                            "Brute-force at offset {} produced {} bytes but no valid PDF operators - trying next offset",
-                                            offset,
-                                            output.len()
-                                        );
-                                        continue;
-                                    }
-                                },
-                                Err(_) if !output.is_empty() => {
-                                    check_limit(&output, self.max_decompressed_bytes)?;
-                                    // Validate partial recovery too
-                                    let decoded_str = String::from_utf8_lossy(&output);
-                                    let has_pdf_operators = decoded_str.contains("BT")
-                                        || decoded_str.contains("ET")
-                                        || decoded_str.contains("Tj")
-                                        || decoded_str.contains("TJ")
-                                        || decoded_str.contains("Tm")
-                                        || decoded_str.contains("Td");
-
-                                    if has_pdf_operators {
-                                        report_partial_recovery(format!(
-                                            "Brute-force partial recovery at offset {}: {} bytes (validated PDF content)",
-                                            offset,
-                                            output.len()
-                                        ));
-                                        return Ok(output);
-                                    } else {
-                                        log::info!(
-                                            "Partial recovery at offset {} but no valid PDF operators - trying next offset",
-                                            offset
-                                        );
-                                        continue;
-                                    }
-                                },
-                                _ => continue,
-                            }
-                        }
-
-                        // SPEC COMPLIANCE FIX: Removed strategies 8-9 that violated PDF spec
-                        //
-                        // Previous strategies 8-9 would return raw uncompressed data for streams
-                        // labeled as /FlateDecode. This violates PDF Spec ISO 32000-1:2008,
-                        // Section 7.3.8.2 which states that if a stream has /Filter /FlateDecode,
-                        // it MUST be compressed with the FlateDecode algorithm.
-                        //
-                        // Returning raw data creates security risks:
-                        // 1. Malicious PDFs could bypass compression validation
-                        // 2. Type confusion attacks (treating compressed data as raw)
-                        // 3. Inconsistent behavior across PDF processors
-                        //
-                        // Correct behavior: If all decompression strategies fail, return an error.
-                        // The stream is either corrupted or malicious, and should not be processed.
-
-                        log::error!(
-                            "All FlateDecode recovery strategies failed. Zlib: {}, Deflate: {}",
-                            e,
-                            deflate_err
-                        );
-                        log::error!(
-                            "Stream labeled as FlateDecode but cannot be decompressed - this violates PDF spec"
-                        );
-                        // The stream's content is lost to whatever reads it;
-                        // say so where a caller reads warnings.
-                        crate::extractors::warnings::push_global_warning(
-                            crate::extractors::warnings::Warning {
-                                category:
-                                    crate::extractors::warnings::WarningCategory::ContentSkipped,
-                                page: None,
-                                message: format!(
-                                    "FlateDecode stream of {} bytes could not be decoded \
-                                     (zlib: {e}; deflate: {deflate_err}); its content is lost",
-                                    input.len()
-                                ),
-                                spec_section: Some("7.4.4"),
-                            },
-                        );
-
-                        Err(Error::Decode(format!(
-                            "FlateDecode decompression failed: stream is labeled as compressed but all decompression attempts failed. \
-                            This violates PDF Spec ISO 32000-1:2008, Section 7.3.8.2. \
-                            Zlib error: {}, Deflate error: {}. Compressed size: {} bytes.",
-                            e,
-                            deflate_err,
-                            input.len()
-                        )))
-                    },
-                }
+                recover(input, &e, self.max_decompressed_bytes)
             },
         }
     }

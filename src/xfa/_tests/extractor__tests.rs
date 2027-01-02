@@ -155,3 +155,46 @@ fn test_packet_name_from_string_non_utf8() {
         assert!(name.contains('\u{FFFD}'));
     }
 }
+
+/// The packets of a form, one of which the array names over and over.
+fn form_naming_a_packet(times: usize, packet_bytes: usize) -> PdfDocument {
+    let mut file = b"%PDF-1.7\n".to_vec();
+    let mut places = Vec::new();
+    let packets = "(a) 3 0 R ".repeat(times);
+    for body in [
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /XFA 4 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [] /Count 0 >>".to_string(),
+        format!("<< /Length {packet_bytes} >>\nstream\n{}\nendstream", " ".repeat(packet_bytes)),
+        format!("[{packets}]"),
+    ] {
+        places.push(file.len());
+        file.extend(format!("{} 0 obj\n{body}\nendobj\n", places.len()).bytes());
+    }
+    let table = file.len();
+    file.extend(b"xref\n0 5\n0000000000 65535 f \n");
+    for at in places {
+        file.extend(format!("{at:010} 00000 n \n").bytes());
+    }
+    file.extend(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{table}\n%%EOF").bytes());
+    PdfDocument::from_bytes(file).expect("opened")
+}
+
+/// The packets of a form are bounded together, also where one stands in it many times.
+#[test]
+fn test_a_packet_named_over_and_over_is_bounded() {
+    const MB: usize = 1024 * 1024;
+    let mut form = form_naming_a_packet(64, MB);
+    assert_eq!(XfaExtractor::extract_xfa(&mut form).expect("read").len(), 64 * MB);
+    let sizes: Vec<(String, usize)> = XfaExtractor::extract_xfa_packets(&mut form)
+        .expect("read")
+        .into_iter()
+        .map(|(name, data)| (name, data.len()))
+        .collect();
+    assert_eq!(sizes, vec![("a".to_string(), MB); 64]);
+    let mut form = form_naming_a_packet(65, MB);
+    let too_large = "Invalid PDF: the packets of the XFA form have more than 64 MB";
+    let refused = XfaExtractor::extract_xfa(&mut form).unwrap_err();
+    assert_eq!(refused.to_string(), too_large);
+    let refused = XfaExtractor::extract_xfa_packets(&mut form).unwrap_err();
+    assert_eq!(refused.to_string(), too_large);
+}

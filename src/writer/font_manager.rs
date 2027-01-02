@@ -167,6 +167,13 @@ impl FontManager {
         font.text_width(text, font_size)
     }
 
+    /// The width of `text` in font units (1/1000 of em) after text of `before` units:
+    /// the sum that [`Self::text_width`] takes, gone on with.
+    pub(crate) fn add_units(&self, before: f32, text: &str, font_name: &str) -> f32 {
+        let font = self.get_font_or_default(font_name);
+        text.chars().fold(before, |sum, c| sum + font.char_width(c))
+    }
+
     /// Calculate the width of a single character.
     pub fn char_width(&self, ch: char, font_name: &str, font_size: f32) -> f32 {
         let font = self.get_font_or_default(font_name);
@@ -904,6 +911,14 @@ impl EmbeddedFont {
     /// 0x0100 clear).
     pub fn subsetting_allowed(&self) -> bool {
         self.subsetting_allowed
+    }
+
+    /// The bytes of the font's program and of what is kept of its `cmap`.
+    #[cfg(feature = "office")]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let of_entry = std::mem::size_of::<(u32, u16)>() + 1;
+        let entries = self.glyph_lookup.capacity() + self.glyph_widths.capacity();
+        self.font_data.len() + entries * of_entry
     }
 
     /// Get the raw font data for embedding.

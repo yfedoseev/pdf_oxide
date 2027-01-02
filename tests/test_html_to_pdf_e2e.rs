@@ -401,6 +401,24 @@ fn pseudo_content_none_emits_nothing() {
     assert!(!extracted.contains("none"));
 }
 
+/// The marker and `::before` of a box that reaches over several pages are on its first
+/// page, `::after` on its last, and neither is repeated.
+#[test]
+fn test_generated_content_is_painted_once_over_several_pages() {
+    let pages_of = |html: &str, css: &str| -> Vec<String> {
+        let pdf = Pdf::from_html_css(html, css, DEJAVU.to_vec()).expect("from_html_css");
+        let doc = PdfDocument::from_bytes(pdf.into_bytes()).expect("re-open PDF");
+        (0..doc.page_count().unwrap())
+            .map(|i| doc.extract_text(i).unwrap().trim().to_string())
+            .collect()
+    };
+    let css = "div { height: 2900px } div::before { content: \"PREFIX\" } \
+               div::after { content: \"SUFFIX\" }";
+    assert_eq!(pages_of("<div></div>", css), ["PREFIX", "", "SUFFIX"]);
+    let item = pages_of("<ul><li>Item</li></ul>", "li { height: 2800px }");
+    assert_eq!(item, ["\u{2022} Item", "", ""]);
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // FU3 — opacity <=0.01 hides the element *and* its text descendants;
 // transform: translate shifts the baseline.

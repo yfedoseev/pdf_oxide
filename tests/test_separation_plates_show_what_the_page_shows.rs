@@ -503,22 +503,23 @@ fn test_an_image_with_a_palette_has_the_inks_of_its_entries() {
     }
 }
 
-/// A palette of hundreds of inks would take hundreds of bytes for each sample.
+/// A palette of as many inks as a colour may have (Annex C, Table C.1) takes a byte for
+/// each of them and each sample.
 #[test]
 fn test_a_palette_too_large_to_look_up_is_reported() {
-    let names = "/Spot ".repeat(300);
-    let entry = "00".repeat(300);
+    let names = "/Spot ".repeat(32);
+    let entry = "00".repeat(32);
     let space = format!(
         "[/Indexed [/DeviceN [{names}] /DeviceGray << /FunctionType 4 /Domain [{}] \
          /Range [0 1] >>] 0 <{entry}>]",
-        "0 1 ".repeat(300)
+        "0 1 ".repeat(32)
     );
     let image = stream_body(
         &format!(
-            "/Type /XObject /Subtype /Image /Width 1000 /Height 1000 /BitsPerComponent 1 \
+            "/Type /XObject /Subtype /Image /Width 3000 /Height 3000 /BitsPerComponent 1 \
              /ColorSpace {space}"
         ),
-        &[0; 125_000],
+        &vec![0; 1_125_000],
     );
     let doc = page("100 0 0 100 0 0 cm /X Do", "/XObject << /X 7 0 R >>", &[image]);
     render_separations(&doc, 0, 72).expect("the plates are made");
@@ -526,7 +527,7 @@ fn test_a_palette_too_large_to_look_up_is_reported() {
         messages(&doc),
         [
             "image 'X' left off the separation plates: Image error: the colours of a palette: a \
-             1000x1000 image of 300-byte samples is over the 268435456-byte decode limit"
+             3000x3000 image of 32-byte samples is over the 268435456-byte decode limit"
         ]
     );
 }

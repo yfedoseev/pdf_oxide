@@ -65,7 +65,7 @@ manual_checked_ops = "allow"
 
 [package]
 name = "pdf_oxide"
-version = "0.3.83"
+version = "0.3.84"
 # MSRV 1.92, raised from 1.88 for v0.3.79 so every dependency can be at its
 # latest release (Rust 1.92 shipped about ten months before 1.100):
 #   - default features: aes 0.9.3+, uuid 1.27+ and zip 9.8+ (via office_oxide)
@@ -352,7 +352,7 @@ barcoders = { version = "2.0", optional = true }
 
 # Office document conversion (PDF to and from DOCX, PPTX, XLSX) via
 # office_oxide, behind the `office` feature (on by default).
-office_oxide = { version = "0.1.12", default-features = false, optional = true }
+office_oxide = { version = "0.1.17", default-features = false, optional = true }
 # Below 3.6: from there on `rustls` means AWS-LC in place of `ring`, 1.1 MB more
 # in every native library and a C build that needs clang-cl on Windows ARM.
 ureq = { version = ">=3.5, <3.6", default-features = false, features = ["rustls"], optional = true }

@@ -443,3 +443,62 @@ fn test_rowspan_group_emits_text_from_all_rows() {
     assert!(texts.iter().any(|t| t == "R2C1"), "R2C1 missing");
     assert!(texts.iter().any(|t| t == "R2C2"), "R2C2 missing");
 }
+
+fn texts_of_pages(doc: &DocumentBuilder, pages: usize) -> Vec<Vec<String>> {
+    let text = |e: &ContentElement| match e {
+        ContentElement::Text(t) => Some(t.text.clone()),
+        _ => None,
+    };
+    (0..pages)
+        .map(|page| doc.page_elements(page).iter().filter_map(text).collect())
+        .collect()
+}
+
+/// A header that takes most of a page is drawn once, and the rows go on after it.
+#[test]
+fn test_a_header_as_tall_as_the_page_is_not_repeated() {
+    let mut doc = DocumentBuilder::new();
+    let page = doc.letter_page().font("Helvetica", 10.0).at(72.0, 720.0);
+    let header = ["word"; 200].join(" ");
+    let config = StreamingTableConfig::new()
+        .column(StreamingColumn::new(header).width_pt(30.0))
+        .repeat_header(true);
+    let mut table = page.streaming_table(config);
+    for i in 0..100 {
+        table
+            .push_row(|r| {
+                r.cell(format!("r{i}"));
+            })
+            .expect("a row");
+    }
+    table.finish().done();
+    let pages = doc.page_count();
+    let all: Vec<String> = texts_of_pages(&doc, pages).concat();
+    let expected: Vec<String> = std::iter::repeat_n("word".to_string(), 200)
+        .chain((0..100).map(|i| format!("r{i}")))
+        .collect();
+    assert_eq!(all, expected);
+}
+
+/// On a page too low for one line, each line gets a page of its own.
+#[test]
+fn test_a_page_too_low_for_a_line_takes_one() {
+    let mut doc = DocumentBuilder::new();
+    let page = doc.page(crate::writer::PageSize::Custom(200.0, 146.0));
+    let page = page.font("Helvetica", 10.0);
+    let config = StreamingTableConfig::new()
+        .column(StreamingColumn::new("H").width_pt(50.0))
+        .repeat_header(true);
+    let mut table = page.streaming_table(config);
+    for i in 0..3 {
+        table
+            .push_row(|r| {
+                r.cell(format!("r{i}"));
+            })
+            .expect("a row");
+    }
+    table.finish().done();
+    let pages = doc.page_count();
+    assert!(pages <= 5, "{pages}");
+    assert_eq!(texts_of_pages(&doc, pages).concat(), ["H", "r0", "r1", "r2"]);
+}

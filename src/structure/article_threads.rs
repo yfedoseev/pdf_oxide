@@ -19,7 +19,9 @@
 use std::collections::HashMap;
 
 use crate::document::PdfDocument;
+use crate::extractors::warnings::{Warning, WarningCategory};
 use crate::geometry::Rect;
+use crate::limits::Allowance;
 use crate::object::{Object, ObjectRef};
 
 /// One bead: a rectangular region on a specific page, in PDF user space.
@@ -44,13 +46,12 @@ pub struct ArticleThread {
 /// non-circular `/N` chains produced by buggy generators.
 const MAX_BEADS_PER_THREAD: usize = 4096;
 
-/// Resolve `obj` to a concrete object, following a single indirect reference.
-fn resolve(doc: &PdfDocument, obj: &Object) -> Option<Object> {
-    match obj.as_reference() {
-        Some(r) => doc.load_object(r).ok(),
-        None => Some(obj.clone()),
-    }
-}
+/// The most beads the threads of a document have together: a bead belongs to one
+/// thread (Table 161, `/T`), and any number of entries may lead into one chain.
+const MAX_BEADS: usize = 1 << 20;
+
+/// The most bytes of titles the threads of a document have together.
+const MAX_TITLE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parse a `/R` rectangle array `[llx lly urx ury]` into a [`Rect`] in user space.
 fn parse_rect(arr: &[Object]) -> Option<Rect> {
@@ -73,7 +74,7 @@ fn parse_rect(arr: &[Object]) -> Option<Rect> {
 /// `MAX_BEADS_PER_THREAD`. Returns an empty vector when the document declares
 /// no threads.
 pub fn parse_article_threads(doc: &PdfDocument) -> Vec<ArticleThread> {
-    let Ok(catalog) = doc.catalog() else {
+    let Ok(catalog) = doc.catalog_shared() else {
         return Vec::new();
     };
     let Some(catalog_dict) = catalog.as_dict() else {
@@ -82,7 +83,7 @@ pub fn parse_article_threads(doc: &PdfDocument) -> Vec<ArticleThread> {
     let Some(threads_obj) = catalog_dict.get("Threads") else {
         return Vec::new();
     };
-    let Some(threads_resolved) = resolve(doc, threads_obj) else {
+    let Some(threads_resolved) = doc.resolve_shared(threads_obj).ok() else {
         return Vec::new();
     };
     let Some(threads_arr) = threads_resolved.as_array() else {
@@ -99,12 +100,27 @@ pub fn parse_article_threads(doc: &PdfDocument) -> Vec<ArticleThread> {
         .collect();
 
     let mut threads = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let titles = Allowance::of(MAX_TITLE_BYTES);
     for thread_ref in threads_arr {
-        if let Some(thread) = parse_one_thread(doc, thread_ref, &page_index) {
+        if seen.len() >= MAX_BEADS {
+            break;
+        }
+        if let Some(thread) = parse_one_thread(doc, thread_ref, &page_index, &mut seen, &titles) {
             if !thread.beads.is_empty() {
                 threads.push(thread);
             }
         }
+    }
+    if seen.len() >= MAX_BEADS || titles.is_spent() {
+        doc.push_structured_warning_once(Warning {
+            category: WarningCategory::ContentSkipped,
+            page: None,
+            message: "the article threads have more beads or longer titles than are read; \
+                      the rest was left out"
+                .to_string(),
+            spec_section: Some("12.4.3"),
+        });
     }
     threads
 }
@@ -113,26 +129,32 @@ fn parse_one_thread(
     doc: &PdfDocument,
     thread_obj: &Object,
     page_index: &HashMap<ObjectRef, usize>,
+    // The beads of this thread and of those before it: one that is listed again,
+    // or runs into another, has no bead a second time.
+    seen: &mut std::collections::HashSet<ObjectRef>,
+    titles: &Allowance,
 ) -> Option<ArticleThread> {
-    let thread = resolve(doc, thread_obj)?;
+    let thread = doc.resolve_shared(thread_obj).ok()?;
     let thread_dict = thread.as_dict()?;
+    let first_ref = thread_dict.get("F")?.as_reference()?;
+    if seen.contains(&first_ref) {
+        return None;
+    }
 
     let title = thread_dict
         .get("I")
-        .and_then(|i| resolve(doc, i))
-        .and_then(|info| info.as_dict()?.get("Title").and_then(string_value));
+        .and_then(|i| doc.resolve_shared(i).ok())
+        .and_then(|info| string_value(info.as_dict()?.get("Title")?, titles));
 
     // First bead is required (/F). Walk /N until we loop back to it.
-    let first_ref = thread_dict.get("F")?.as_reference()?;
     let mut beads = Vec::new();
-    let mut seen = std::collections::HashSet::new();
     let mut cur = Some(first_ref);
 
     while let Some(bead_ref) = cur {
         if !seen.insert(bead_ref) || beads.len() >= MAX_BEADS_PER_THREAD {
             break; // circular wrap (normal terminator) or runaway chain
         }
-        let Ok(bead_obj) = doc.load_object(bead_ref) else {
+        let Ok(bead_obj) = doc.load_object_shared(bead_ref) else {
             break;
         };
         let Some(bead_dict) = bead_obj.as_dict() else {
@@ -164,9 +186,11 @@ fn parse_bead(
 }
 
 /// Decode a PDF text string object into a Rust `String` (best-effort).
-fn string_value(obj: &Object) -> Option<String> {
+fn string_value(obj: &Object, allowance: &Allowance) -> Option<String> {
     match obj {
-        Object::String(bytes) => Some(crate::text_string::decode_text_string(bytes)),
+        Object::String(bytes) if allowance.take(bytes.len()) => {
+            Some(crate::text_string::decode_text_string(bytes))
+        },
         _ => None,
     }
 }

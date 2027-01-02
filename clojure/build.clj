@@ -14,7 +14,7 @@
             [deps-deploy.deps-deploy :as dd]))
 
 (def lib 'fyi.oxide/pdf-oxide-clojure)
-(def version "0.3.83")
+(def version "0.3.84")
 (def class-dir "target/classes")
 (def basis (delay (b/create-basis {:project "deps.edn"})))
 (def jar-file (format "target/%s-%s.jar" (name lib) version))

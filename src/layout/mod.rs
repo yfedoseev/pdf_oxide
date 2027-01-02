@@ -8,11 +8,15 @@
 
 pub mod area_filter;
 pub(crate) mod cell_band_index;
+pub(crate) mod cell_tokens;
 pub mod clustering;
 pub mod column_thresholds;
 pub(crate) mod compact_spans;
 pub mod document_analyzer;
+pub(crate) mod first_box_at;
 pub mod font_stats;
+pub(crate) mod heights;
+pub(crate) mod line_bands;
 pub(crate) mod overdrawn;
 pub mod reading_order;
 pub mod region_classifier;

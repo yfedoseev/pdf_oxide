@@ -139,6 +139,7 @@ pub(crate) fn join_rotated_glyph_chains(spans: &mut Vec<TextSpan>) {
                 // No drawn parts: the chains join before any reading pass
                 // moves a run, so the chain's box is where it is drawn.
                 target.text.push_str(&s.text);
+                target.past_pen.extend_from_slice(&s.past_pen);
                 if target.char_widths.is_empty() || s.char_widths.is_empty() {
                     target.char_widths.clear();
                 } else {

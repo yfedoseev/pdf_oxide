@@ -104,7 +104,8 @@
 #define MAX_STACK 256
 
 /**
- * Maximum number of instructions the evaluator will execute. Type 4 has no
+ * Maximum number of instructions a program may hold, its blocks and the
+ * operators after them counted, and the evaluator will execute. Type 4 has no
  * loops in the language proper, but nested `if`/`ifelse` plus large generated
  * bodies (or pathological streams crafted to consume CPU) can still produce
  * arbitrarily many steps. 100 000 is generous for any realistic tint

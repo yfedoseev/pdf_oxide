@@ -260,3 +260,60 @@ fn resolves_indirect_blend_mode_array_with_indirect_elements() {
     let parsed = parse_ext_g_state_inner(&obj, &doc).expect("parses");
     assert_eq!(parsed.blend_mode.as_deref(), Some("Multiply"));
 }
+
+/// What a graphics state holds is copied for each thing painted: names, the backdrop and the
+/// transfer function of a soft mask are bounded (§11.6.5.3, Table 144).
+#[test]
+fn test_what_a_state_holds_of_a_dictionary_is_bounded() {
+    use crate::content::graphics_state::SoftMaskForm;
+    let doc = fixture_doc();
+    let long = dict(&[("BM", Object::Name("M".repeat(10_000)))]);
+    let mode = parse_ext_g_state_inner(&long, &doc).unwrap().blend_mode;
+    assert_eq!(mode, Some("M".repeat(4096)));
+
+    crate::extractors::warnings::drain_global_warnings();
+    let mask = |numbers: usize, samples: usize| -> SoftMaskForm {
+        let Object::Dictionary(mut function) =
+            dict(&[("C0", Object::Array(vec![Object::Integer(0); numbers]))])
+        else {
+            unreachable!("a dictionary")
+        };
+        function.insert("FunctionType".to_string(), Object::Integer(0));
+        let function = Object::Stream {
+            dict: function,
+            data: vec![0; samples].into(),
+        };
+        let smask = dict(&[
+            ("S", Object::Name("Luminosity".to_string())),
+            ("G", Object::Reference(crate::object::ObjectRef::new(9, 0))),
+            ("BC", Object::Array(vec![Object::Real(0.5); numbers])),
+            ("TR", function),
+        ]);
+        match parse_ext_g_state_inner(&dict(&[("SMask", smask)]), &doc)
+            .unwrap()
+            .smask
+        {
+            Some(SoftMaskValue::Form(form)) => form,
+            other => panic!("{other:?}"),
+        }
+    };
+    let messages = || -> Vec<String> {
+        let warnings = crate::extractors::warnings::drain_global_warnings();
+        warnings
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
+    };
+    let small = mask(4, 1_000_000);
+    assert_eq!(small.backdrop, Some(vec![0.5; 4]));
+    assert!(small.transfer.is_some());
+    assert_eq!(messages(), Vec::<String>::new());
+    let large = mask(10_000, 1);
+    assert_eq!(large.backdrop, Some(vec![0.5; 32]));
+    assert!(large.transfer.is_none());
+    assert_eq!(
+        messages(),
+        ["the transfer function of a soft mask takes more than 65536 bytes besides its samples; \
+          the mask is used without it"]
+    );
+}

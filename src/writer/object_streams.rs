@@ -8,6 +8,7 @@
 use super::object_serializer::ObjectSerializer;
 use crate::error::{Error, Result};
 use crate::object::Object;
+use crate::writer::offset_bases::OffsetBases;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 
@@ -195,11 +196,27 @@ pub(crate) fn write_cross_reference_stream(
     trailer: Vec<(&str, Object)>,
     compress: bool,
 ) -> Result<u64> {
-    let xref_start = out.len() as u64;
+    let from = OffsetBases::default();
+    write_cross_reference_stream_from(out, entries, xref_id, size, trailer, compress, from)
+}
+
+/// [`write_cross_reference_stream`] with the offsets of the stream itself counted `from`
+/// where those of `entries` already are.
+pub(crate) fn write_cross_reference_stream_from(
+    out: &mut Vec<u8>,
+    entries: &mut BTreeMap<u32, XrefEntry>,
+    xref_id: u32,
+    size: u32,
+    trailer: Vec<(&str, Object)>,
+    compress: bool,
+    from: OffsetBases,
+) -> Result<u64> {
+    let position = out.len() as u64;
+    let xref_start = position - from.sections;
     entries.insert(
         xref_id,
         XrefEntry::Offset {
-            offset: xref_start,
+            offset: position - from.entries,
             generation: 0,
         },
     );

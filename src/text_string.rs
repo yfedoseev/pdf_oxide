@@ -50,6 +50,17 @@ pub fn decode_text_string(bytes: &[u8]) -> String {
     }
 }
 
+/// The text string `bytes` decoded, `None` when `allowance` has no room for it.
+pub(crate) fn decode_within(bytes: &[u8], allowance: &crate::limits::Allowance) -> Option<String> {
+    if !allowance.take(bytes.len()) {
+        return None;
+    }
+    let text = decode_text_string(bytes);
+    allowance
+        .take(text.len().saturating_sub(bytes.len()))
+        .then_some(text)
+}
+
 /// Remove `ESC … ESC` language escapes from decoded UTF-16 text.
 fn strip_language_escapes(s: String) -> String {
     if !s.contains('\u{1B}') {

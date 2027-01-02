@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "pdf_oxide"
-version = "0.3.83"
+version = "0.3.84"
 dependencies = [
  "aes",
  "aws-lc-rs",

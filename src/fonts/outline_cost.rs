@@ -6,6 +6,7 @@
 //! to 8^10 of them from about a kilobyte. The walk here takes the same steps,
 //! draws nothing, and stops at [`MAX_OUTLINE_STEPS`].
 
+use super::cff_encoding::push_operand;
 use std::collections::BTreeSet;
 
 /// The most operators, operands and points one glyph's outline may take. A
@@ -24,13 +25,11 @@ pub(crate) fn face_glyph_is_affordable(face: &ttf_parser::Face<'_>, gid: u16) ->
     // The table the reader outlines the glyph from, of those it could parse.
     let parsed = face.tables();
     let within = if parsed.glyf.is_some() {
-        let (Some(glyf), Some(loca)) = (table(b"glyf"), table(b"loca")) else {
+        let Some(font) = Glyf::of(face) else {
             return true;
         };
-        let long =
-            parsed.head.index_to_location_format == ttf_parser::head::IndexToLocationFormat::Long;
         let mut left = MAX_OUTLINE_STEPS;
-        walk_component(&Glyf { glyf, loca, long }, gid, 0, &mut left)
+        walk_component(&font, gid, 0, &mut left)
     } else if parsed.cff.is_some() {
         table(b"CFF ").is_none_or(|cff| charstring_is_affordable(cff, gid))
     } else if parsed.cff2.is_some() {
@@ -71,6 +70,17 @@ struct Glyf<'a> {
 }
 
 impl<'a> Glyf<'a> {
+    fn of(face: &ttf_parser::Face<'a>) -> Option<Self> {
+        let raw = face.raw_face();
+        let table = |tag: &[u8; 4]| raw.table(ttf_parser::Tag::from_bytes(tag));
+        let format = face.tables().head.index_to_location_format;
+        Some(Self {
+            glyf: table(b"glyf")?,
+            loca: table(b"loca")?,
+            long: format == ttf_parser::head::IndexToLocationFormat::Long,
+        })
+    }
+
     fn glyph(&self, gid: u16) -> Option<&'a [u8]> {
         let at = |n: usize| -> Option<usize> {
             if self.long {
@@ -165,6 +175,12 @@ impl Iterator for Components<'_> {
     }
 }
 
+/// What the TrueType program `face` states as the outline of glyph `gid`, empty for a glyph
+/// that has none; `None` where that cannot be told.
+pub(crate) fn stated_outline<'a>(face: &ttf_parser::Face<'a>, gid: u16) -> Option<&'a [u8]> {
+    Glyf::of(face)?.glyph(gid)
+}
+
 /// The most glyphs a ligature is read from: `ffi` is three.
 const MAX_LIGATURE_PARTS: usize = 8;
 
@@ -172,16 +188,7 @@ const MAX_LIGATURE_PARTS: usize = 8;
 /// by side, from left to right; `None` for a glyph that is not made so (a
 /// simple one, or a letter with its accent over it).
 pub(crate) fn glyphs_set_side_by_side(face: &ttf_parser::Face<'_>, gid: u16) -> Option<Vec<u16>> {
-    let raw = face.raw_face();
-    let table = |tag: &[u8; 4]| raw.table(ttf_parser::Tag::from_bytes(tag));
-    let long = face.tables().head.index_to_location_format
-        == ttf_parser::head::IndexToLocationFormat::Long;
-    let font = Glyf {
-        glyf: table(b"glyf")?,
-        loca: table(b"loca")?,
-        long,
-    };
-    let data = font.glyph(gid)?;
+    let data = Glyf::of(face)?.glyph(gid)?;
     if be16(data, 0)? as i16 >= 0 {
         return None;
     }
@@ -303,11 +310,11 @@ fn dict_operands(data: &[u8], wanted: u16) -> Option<Vec<i64>> {
                 operands.clear();
             },
             28 => {
-                operands.push(i64::from(be16(data, at)? as i16));
+                push_operand(&mut operands, i64::from(be16(data, at)? as i16))?;
                 at += 2;
             },
             29 => {
-                operands.push(i64::from(be32(data, at)? as i32));
+                push_operand(&mut operands, i64::from(be32(data, at)? as i32))?;
                 at += 4;
             },
             30 => {
@@ -318,15 +325,21 @@ fn dict_operands(data: &[u8], wanted: u16) -> Option<Vec<i64>> {
                         break;
                     }
                 }
-                operands.push(0);
+                push_operand(&mut operands, 0)?;
             },
-            32..=246 => operands.push(i64::from(b) - 139),
+            32..=246 => push_operand(&mut operands, i64::from(b) - 139)?,
             247..=250 => {
-                operands.push((i64::from(b) - 247) * 256 + i64::from(*data.get(at)?) + 108);
+                push_operand(
+                    &mut operands,
+                    (i64::from(b) - 247) * 256 + i64::from(*data.get(at)?) + 108,
+                )?;
                 at += 1;
             },
             251..=254 => {
-                operands.push(-(i64::from(b) - 251) * 256 - i64::from(*data.get(at)?) - 108);
+                push_operand(
+                    &mut operands,
+                    -(i64::from(b) - 251) * 256 - i64::from(*data.get(at)?) - 108,
+                )?;
                 at += 1;
             },
             _ => {},

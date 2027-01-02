@@ -355,3 +355,39 @@ fn test_to_points_degenerate_curve() {
     assert!(sub.len() < 10, "degenerate curve over-subdivided: {} points", sub.len());
     assert!(sub.iter().all(|&p| p == (5.0, 5.0)));
 }
+
+/// A curve is divided into no more than 4,096 pieces, however wide it is.
+#[test]
+fn test_to_points_divides_a_vast_curve_into_a_bounded_number_of_pieces() {
+    let path = PathContent::from_operations(vec![
+        PathOperation::MoveTo(0.0, 0.0),
+        PathOperation::CurveTo(0.0, 1e30, 1e30, 1e30, 1e30, 0.0),
+    ]);
+    assert_eq!(path.to_points(1e-3)[0].len(), 4097);
+}
+
+/// One whose control points are no numbers is its end point alone.
+#[test]
+fn test_to_points_draws_a_curve_without_numbers_as_its_chord() {
+    for odd in [f32::NAN, f32::INFINITY] {
+        let path = PathContent::from_operations(vec![
+            PathOperation::MoveTo(0.0, 0.0),
+            PathOperation::CurveTo(odd, 1.0, 2.0, odd, 3.0, 0.0),
+        ]);
+        assert_eq!(path.to_points(0.1), [vec![(0.0, 0.0), (3.0, 0.0)]]);
+    }
+}
+
+/// All curves of a path together are divided into a bounded number of points; those past
+/// it are drawn as their chords.
+#[test]
+fn test_to_points_bounds_the_points_of_all_curves_of_a_path() {
+    let curves = 400_usize;
+    let mut operations = vec![PathOperation::MoveTo(0.0, 0.0)];
+    for _ in 0..curves {
+        operations.push(PathOperation::CurveTo(0.0, 1e30, 1e30, 1e30, 1e30, 0.0));
+    }
+    let points = PathContent::from_operations(operations).to_points(1e-3);
+    let divided = MAX_FLATTENED_POINTS / 4096;
+    assert_eq!(points[0].len(), 1 + divided * 4096 + (curves - divided));
+}

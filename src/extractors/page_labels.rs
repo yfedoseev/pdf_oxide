@@ -11,6 +11,7 @@
 
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
+use crate::limits::Allowance;
 use crate::object::Object;
 
 #[cfg(test)]
@@ -21,27 +22,30 @@ pub use crate::model::page_labels::{PageLabelRange, PageLabelStyle};
 /// `MAX_RECURSION_DEPTH` in the document module's colour-space walker.
 const MAX_NUMBER_TREE_DEPTH: u32 = 100;
 
+/// The most bytes the prefixes of a document's page labels come to, in the ranges
+/// and on the pages. Any number of ranges may name one label dictionary.
+const MAX_LABEL_BYTES: usize = if cfg!(test) {
+    1024 * 1024
+} else {
+    64 * 1024 * 1024
+};
+
 /// Page labels extractor.
 pub struct PageLabelExtractor;
 
 impl PageLabelExtractor {
-    /// Helper function to resolve an Object (handles indirect references).
-    fn resolve_object(doc: &PdfDocument, obj: &Object) -> Result<Object> {
-        if let Some(ref_val) = obj.as_reference() {
-            doc.load_object(ref_val)
-        } else {
-            Ok(obj.clone())
-        }
-    }
-
     /// Decode a text string (§7.9.2.2) with the crate's one decoder.
     fn decode_text_string(bytes: &[u8]) -> Option<String> {
         Some(crate::text_string::decode_text_string(bytes))
     }
 
     /// Parse a page label dictionary.
-    fn parse_label_dict(doc: &PdfDocument, dict_obj: &Object) -> Result<PageLabelRange> {
-        let dict_resolved = Self::resolve_object(doc, dict_obj)?;
+    fn parse_label_dict(
+        doc: &PdfDocument,
+        dict_obj: &Object,
+        prefixes: &Allowance,
+    ) -> Result<PageLabelRange> {
+        let dict_resolved = doc.resolve_shared(dict_obj)?;
         let dict = dict_resolved
             .as_dict()
             .ok_or_else(|| Error::InvalidPdf("Page label entry is not a dictionary".to_string()))?;
@@ -60,6 +64,9 @@ impl PageLabelExtractor {
         // /P - prefix string (optional)
         if let Some(prefix_obj) = dict.get("P") {
             if let Some(prefix_bytes) = prefix_obj.as_string() {
+                if !prefixes.take(prefix_bytes.len()) {
+                    return Err(Self::too_long());
+                }
                 if let Some(prefix_str) = Self::decode_text_string(prefix_bytes) {
                     range.prefix = Some(prefix_str);
                 }
@@ -96,13 +103,15 @@ impl PageLabelExtractor {
     /// than a catchable panic.
     fn parse_number_tree(doc: &PdfDocument, tree_obj: &Object) -> Result<Vec<PageLabelRange>> {
         let mut visited = std::collections::HashSet::new();
-        Self::parse_number_tree_inner(doc, tree_obj, &mut visited, 0)
+        let prefixes = Allowance::of(MAX_LABEL_BYTES);
+        Self::parse_number_tree_inner(doc, tree_obj, &mut visited, &prefixes, 0)
     }
 
     fn parse_number_tree_inner(
         doc: &PdfDocument,
         tree_obj: &Object,
         visited: &mut std::collections::HashSet<crate::object::ObjectRef>,
+        prefixes: &Allowance,
         depth: u32,
     ) -> Result<Vec<PageLabelRange>> {
         if depth >= MAX_NUMBER_TREE_DEPTH {
@@ -112,16 +121,21 @@ impl PageLabelExtractor {
             );
             return Ok(Vec::new());
         }
-        // A node reached twice is a cycle, not a deeper tree. Only indirect
-        // nodes can form one — a direct dictionary cannot name itself.
-        if let Some(node_ref) = tree_obj.as_reference() {
-            if !visited.insert(node_ref) {
-                log::warn!("PageLabels number tree revisits a node; treating it as a cycle");
-                return Ok(Vec::new());
+        // A node, or an array of one, that is reached twice is a cycle or stands for
+        // two nodes at once, not a deeper tree. Only what is indirect can be: a value
+        // written in place has one place.
+        let mut is_new = |value: &Object| {
+            let is_new = value.as_reference().is_none_or(|at| visited.insert(at));
+            if !is_new {
+                log::warn!("PageLabels number tree reaches an object again; leaving it out");
             }
+            is_new
+        };
+        if !is_new(tree_obj) {
+            return Ok(Vec::new());
         }
 
-        let tree_resolved = Self::resolve_object(doc, tree_obj)?;
+        let tree_resolved = doc.resolve_shared(tree_obj)?;
         let tree_dict = tree_resolved
             .as_dict()
             .ok_or_else(|| Error::InvalidPdf("PageLabels is not a dictionary".to_string()))?;
@@ -129,8 +143,8 @@ impl PageLabelExtractor {
         let mut ranges = Vec::new();
 
         // Check for /Nums array (leaf node)
-        if let Some(nums_obj) = tree_dict.get("Nums") {
-            let nums_resolved = Self::resolve_object(doc, nums_obj)?;
+        if let Some(nums_obj) = tree_dict.get("Nums").filter(|nums| is_new(nums)) {
+            let nums_resolved = doc.resolve_shared(nums_obj)?;
             if let Some(nums_arr) = nums_resolved.as_array() {
                 // Parse pairs: [page_index, label_dict, page_index, label_dict, ...]
                 let mut i = 0;
@@ -140,7 +154,8 @@ impl PageLabelExtractor {
 
                     if let Some(page_index) = page_index_obj.as_integer() {
                         if page_index >= 0 {
-                            let mut label_range = Self::parse_label_dict(doc, label_dict_obj)?;
+                            let mut label_range =
+                                Self::parse_label_dict(doc, label_dict_obj, prefixes)?;
                             label_range.start_page = page_index as usize;
                             ranges.push(label_range);
                         }
@@ -152,12 +167,12 @@ impl PageLabelExtractor {
         }
 
         // Check for /Kids array (intermediate node)
-        if let Some(kids_obj) = tree_dict.get("Kids") {
-            let kids_resolved = Self::resolve_object(doc, kids_obj)?;
+        if let Some(kids_obj) = tree_dict.get("Kids").filter(|kids| is_new(kids)) {
+            let kids_resolved = doc.resolve_shared(kids_obj)?;
             if let Some(kids_arr) = kids_resolved.as_array() {
                 for kid_obj in kids_arr {
                     let kid_ranges =
-                        Self::parse_number_tree_inner(doc, kid_obj, visited, depth + 1)?;
+                        Self::parse_number_tree_inner(doc, kid_obj, visited, prefixes, depth + 1)?;
                     ranges.extend(kid_ranges);
                 }
             }
@@ -200,22 +215,42 @@ impl PageLabelExtractor {
         #[cfg(test)]
         EXTRACTS.with(|n| n.set(n.get() + 1));
         // Get document catalog
-        let catalog = doc.catalog()?;
+        let catalog = doc.catalog_shared()?;
         let catalog_dict = catalog
             .as_dict()
             .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
 
-        // Check if PageLabels exists
-        let page_labels_obj = match catalog_dict.get("PageLabels") {
-            Some(obj) => obj.clone(),
-            None => {
-                // No PageLabels in this document
-                return Ok(Vec::new());
-            },
+        let Some(page_labels) = catalog_dict.get("PageLabels") else {
+            return Ok(Vec::new());
         };
+        let ranges = Self::parse_number_tree(doc, page_labels)?;
+        Self::refuse_endless_labels(&ranges, doc.page_count()?)?;
+        Ok(ranges)
+    }
 
-        // Parse the number tree
-        Self::parse_number_tree(doc, &page_labels_obj)
+    /// The error when the labels of `pages` pages come to more than
+    /// [`MAX_LABEL_BYTES`]: each page of a range has its prefix again.
+    fn refuse_endless_labels(ranges: &[PageLabelRange], pages: usize) -> Result<()> {
+        let ends = ranges.iter().skip(1).map(|next| next.start_page);
+        let bytes = ranges
+            .iter()
+            .zip(ends.chain([pages]))
+            .map(|(range, end)| {
+                let prefix = range.prefix.as_ref().map_or(0, String::len);
+                // The prefix itself, and once for each page labelled with it.
+                prefix.saturating_mul(1 + end.min(pages).saturating_sub(range.start_page))
+            })
+            .fold(0, usize::saturating_add);
+        if bytes > MAX_LABEL_BYTES {
+            return Err(Self::too_long());
+        }
+        Ok(())
+    }
+
+    fn too_long() -> Error {
+        Error::InvalidPdf(format!(
+            "the prefixes of the page labels come to more than {MAX_LABEL_BYTES} bytes"
+        ))
     }
 
     /// Get the label for a specific page.
@@ -254,8 +289,19 @@ impl PageLabelExtractor {
     ///
     /// A vector of page labels, one for each page.
     pub fn get_all_labels(ranges: &[PageLabelRange], page_count: usize) -> Vec<String> {
+        if !ranges.is_sorted_by_key(|range| range.start_page) {
+            return (0..page_count)
+                .map(|i| Self::get_label(ranges, i))
+                .collect();
+        }
+        let mut begun = 0;
         (0..page_count)
-            .map(|i| Self::get_label(ranges, i))
+            .map(|i| {
+                while ranges.get(begun).is_some_and(|next| next.start_page <= i) {
+                    begun += 1;
+                }
+                Self::get_label(&ranges[begun.saturating_sub(1)..begun], i)
+            })
             .collect()
     }
 }

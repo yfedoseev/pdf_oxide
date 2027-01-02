@@ -10,6 +10,7 @@
 //! - Uses system fonts as fallback when embedded fonts aren't available
 //! - Renders text using harfrust for shaping and tiny-skia for drawing glyph paths
 
+use super::page_buffers::{both_rows, DeviceRows, NO_ROWS};
 use super::{create_fill_paint, create_stroke_paint, guarded_fill_path, guarded_stroke_path};
 use crate::content::operators::TextElement;
 use crate::content::GraphicsState;
@@ -55,34 +56,14 @@ fn paint_glyph_outline(
     clip_mask: Option<&tiny_skia::Mask>,
 ) {
     let knocked_out = TEXT_KNOCKOUT.with(|k| {
-        let opaque = gs.fill_alpha >= 1.0
-            && gs.stroke_alpha >= 1.0
-            && gs.blend_mode == "Normal"
-            && gs.smask.is_none();
-        if opaque {
-            return None;
-        }
         let mut k = k.borrow_mut();
-        // The backdrop is taken at the first glyph that needs it, so a text
-        // object of opaque glyphs copies nothing. Opaque glyphs of the same
-        // object drawn before it are then part of that backdrop — a
-        // transparent glyph over one composites with it rather than
-        // replacing it, which is what every glyph did before.
-        if matches!(*k, TextKnockout::Pending) {
-            *k = TextKnockout::Ready(TextKnockoutBackdrop {
-                width: pixmap.width(),
-                height: pixmap.height(),
-                data: pixmap.data().to_vec(),
-            });
-        }
-        let TextKnockout::Ready(backdrop) = &*k else {
-            return None;
-        };
-        if backdrop.width != pixmap.width() || backdrop.height != pixmap.height() {
+        if matches!(*k, TextKnockout::Off) {
             return None;
         }
+        let place = glyph_box(pixmap, path, gs, transform, path_scale);
+        let backdrop = k.backdrop_for(pixmap, gs, place.map_or(0..0, |[_, y0, _, y1]| y0..y1))?;
         paint_glyph_knocked_out(
-            pixmap, backdrop, path, fill_paint, gs, transform, path_scale, clip_mask,
+            pixmap, backdrop, path, fill_paint, gs, transform, path_scale, clip_mask, place?,
         )
     });
     if knocked_out.is_none() {
@@ -97,7 +78,33 @@ fn paint_glyph_outline(
 pub(crate) struct TextKnockoutBackdrop {
     width: u32,
     height: u32,
+    /// The page's bytes, in the rows that are held.
     data: Vec<u8>,
+    /// The rows that are held: each from before a glyph was painted on it.
+    held: Vec<bool>,
+}
+
+impl TextKnockoutBackdrop {
+    fn of(pixmap: &Pixmap) -> Self {
+        Self {
+            width: pixmap.width(),
+            height: pixmap.height(),
+            data: vec![0; pixmap.data().len()],
+            held: vec![false; pixmap.height() as usize],
+        }
+    }
+
+    /// Hold the `rows` a glyph is about to be painted on.
+    fn hold(&mut self, pixmap: &Pixmap, rows: std::ops::Range<usize>) {
+        let row_bytes = self.width as usize * 4;
+        for row in rows {
+            if !std::mem::replace(&mut self.held[row], true) {
+                let bytes = row * row_bytes..(row + 1) * row_bytes;
+                self.data[bytes.clone()].copy_from_slice(&pixmap.data()[bytes]);
+                crate::work::add(crate::work::Work::PaintSnapshotBytes, row_bytes);
+            }
+        }
+    }
 }
 
 /// Whether glyphs painted on this thread knock each other out.
@@ -108,6 +115,74 @@ enum TextKnockout {
     Pending,
     /// Yes, against this backdrop.
     Ready(TextKnockoutBackdrop),
+}
+
+impl TextKnockout {
+    /// What a glyph painted under `gs` on the `rows` of `pixmap` is knocked out
+    /// against; `None` when it is not.
+    ///
+    /// The backdrop begins at the first glyph that needs it, so a text object of
+    /// opaque glyphs copies nothing. Opaque glyphs of the same object drawn before it
+    /// are then part of that backdrop — a transparent glyph over one composites with
+    /// it rather than replacing it. Those drawn after it are not.
+    fn backdrop_for(
+        &mut self,
+        pixmap: &Pixmap,
+        gs: &GraphicsState,
+        rows: std::ops::Range<usize>,
+    ) -> Option<&TextKnockoutBackdrop> {
+        let is_opaque = is_opaque(gs);
+        if matches!(self, Self::Pending) && !is_opaque {
+            *self = Self::Ready(TextKnockoutBackdrop::of(pixmap));
+        }
+        let Self::Ready(backdrop) = self else {
+            return None;
+        };
+        if (backdrop.width, backdrop.height) != (pixmap.width(), pixmap.height()) {
+            return None;
+        }
+        backdrop.hold(pixmap, rows);
+        (!is_opaque).then_some(backdrop)
+    }
+}
+
+/// Whether a glyph painted under `gs` hides what is under it.
+fn is_opaque(gs: &GraphicsState) -> bool {
+    gs.fill_alpha >= 1.0
+        && gs.stroke_alpha >= 1.0
+        && gs.blend_mode == "Normal"
+        && gs.smask.is_none()
+}
+
+/// The pixels `[x0, y0, x1, y1]` of `pixmap` a glyph can touch; `None` when there are
+/// none.
+fn glyph_box(
+    pixmap: &Pixmap,
+    path: &tiny_skia::Path,
+    gs: &GraphicsState,
+    transform: Transform,
+    path_scale: f32,
+) -> Option<[usize; 4]> {
+    let (w, h) = (i64::from(pixmap.width()), i64::from(pixmap.height()));
+    let bounds = path.clone().transform(transform)?.bounds();
+    // A stroked outline reaches past the path by up to half its width, more
+    // at a miter; device width is the user-space width under the CTM.
+    let stroke_reach = if matches!(gs.render_mode, 1 | 2 | 5 | 6) {
+        let tm = &gs.text_matrix;
+        let tm_scale = (tm.a * tm.d - tm.b * tm.c).abs().sqrt();
+        let glyph_to_user = (path_scale * tm_scale).abs().max(1e-6);
+        let device =
+            gs.line_width / glyph_to_user * crate::rendering::device_scale(transform) as f32;
+        device * gs.miter_limit.max(1.0)
+    } else {
+        0.0
+    };
+    let pad = 2.0 + stroke_reach.min(4096.0);
+    let x0 = ((bounds.left() - pad).floor() as i64).clamp(0, w);
+    let y0 = ((bounds.top() - pad).floor() as i64).clamp(0, h);
+    let x1 = ((bounds.right() + pad).ceil() as i64).clamp(0, w);
+    let y1 = ((bounds.bottom() + pad).ceil() as i64).clamp(0, h);
+    (x1 > x0 && y1 > y0).then_some([x0 as usize, y0 as usize, x1 as usize, y1 as usize])
 }
 
 thread_local! {
@@ -149,7 +224,7 @@ impl Drop for TextKnockoutGuard {
 /// over `b`, the result is `scratch + (1 - c)·(cur - b)`: where no earlier
 /// glyph touched the pixel (`cur = b`) that is exactly the glyph painted, and
 /// where one did, the later glyph shows in place of it rather than over it.
-/// Only the glyph's device box is touched. `None` when the box is empty.
+/// Only the glyph's device box is touched.
 #[allow(clippy::too_many_arguments)]
 fn paint_glyph_knocked_out(
     pixmap: &mut Pixmap,
@@ -160,32 +235,10 @@ fn paint_glyph_knocked_out(
     transform: Transform,
     path_scale: f32,
     clip_mask: Option<&tiny_skia::Mask>,
+    [x0, y0, x1, y1]: [usize; 4],
 ) -> Option<()> {
-    let (w, h) = (pixmap.width() as i64, pixmap.height() as i64);
-    let bounds = path.clone().transform(transform)?.bounds();
-    // A stroked outline reaches past the path by up to half its width, more
-    // at a miter; device width is the user-space width under the CTM.
-    let stroke_reach = if matches!(gs.render_mode, 1 | 2 | 5 | 6) {
-        let tm = &gs.text_matrix;
-        let tm_scale = (tm.a * tm.d - tm.b * tm.c).abs().sqrt();
-        let glyph_to_user = (path_scale * tm_scale).abs().max(1e-6);
-        let device =
-            gs.line_width / glyph_to_user * crate::rendering::device_scale(transform) as f32;
-        device * gs.miter_limit.max(1.0)
-    } else {
-        0.0
-    };
-    let pad = 2.0 + stroke_reach.min(4096.0);
-    let x0 = ((bounds.left() - pad).floor() as i64).clamp(0, w);
-    let y0 = ((bounds.top() - pad).floor() as i64).clamp(0, h);
-    let x1 = ((bounds.right() + pad).ceil() as i64).clamp(0, w);
-    let y1 = ((bounds.bottom() + pad).ceil() as i64).clamp(0, h);
-    if x1 <= x0 || y1 <= y0 {
-        return Some(());
-    }
+    let width = pixmap.width() as usize;
     let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let (x0, y0) = (x0 as usize, y0 as usize);
-    let width = w as usize;
     let local = transform.post_translate(-(x0 as f32), -(y0 as f32));
     let local_clip = clip_mask.and_then(|m| {
         let mut sub = tiny_skia::Mask::new(bw, bh)?;
@@ -276,11 +329,19 @@ pub(crate) fn text_shape_alpha(gs: &GraphicsState) -> u32 {
 /// Whether a glyph painted under `gs` is knocked out against its text object at
 /// all: the paint is not opaque, and the text object has knockout on (§9.3.8).
 pub(crate) fn text_knockout_applies(gs: &GraphicsState) -> bool {
-    let opaque = gs.fill_alpha >= 1.0
-        && gs.stroke_alpha >= 1.0
-        && gs.blend_mode == "Normal"
-        && gs.smask.is_none();
-    !opaque && TEXT_KNOCKOUT.with(|k| !matches!(*k.borrow(), TextKnockout::Off))
+    !is_opaque(gs) && TEXT_KNOCKOUT.with(|k| !matches!(*k.borrow(), TextKnockout::Off))
+}
+
+/// Hold all of `pixmap` that is not held yet, before something other than the outline of a
+/// glyph is painted on it: glyphs of the open text object that come later may be knocked out.
+pub(crate) fn hold_text_knockout_backdrop(pixmap: &Pixmap) {
+    TEXT_KNOCKOUT.with_borrow_mut(|k| {
+        if let TextKnockout::Ready(backdrop) = k {
+            if (backdrop.width, backdrop.height) == (pixmap.width(), pixmap.height()) {
+                backdrop.hold(pixmap, 0..pixmap.height() as usize);
+            }
+        }
+    });
 }
 
 /// The backdrop of the open text object over the device box `(x0, y0, bw, bh)`
@@ -297,33 +358,12 @@ pub(crate) fn text_knockout_backdrop_region(
     bw: usize,
     bh: usize,
 ) -> Option<Vec<u8>> {
-    TEXT_KNOCKOUT.with(|k| {
-        let opaque = gs.fill_alpha >= 1.0
-            && gs.stroke_alpha >= 1.0
-            && gs.blend_mode == "Normal"
-            && gs.smask.is_none();
-        if opaque {
-            return None;
-        }
-        let mut k = k.borrow_mut();
-        if matches!(*k, TextKnockout::Pending) {
-            *k = TextKnockout::Ready(TextKnockoutBackdrop {
-                width: pixmap.width(),
-                height: pixmap.height(),
-                data: pixmap.data().to_vec(),
-            });
-        }
-        let TextKnockout::Ready(backdrop) = &*k else {
-            return None;
-        };
-        let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
-        if backdrop.width as usize != w
-            || backdrop.height as usize != h
-            || x0 + bw > w
-            || y0 + bh > h
-        {
-            return None;
-        }
+    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
+    if x0 + bw > w || y0 + bh > h {
+        return None;
+    }
+    TEXT_KNOCKOUT.with_borrow_mut(|k| {
+        let backdrop = k.backdrop_for(pixmap, gs, y0..y0 + bh)?;
         let mut region = Vec::with_capacity(bw * bh * 4);
         for row in 0..bh {
             let from = ((y0 + row) * w + x0) * 4;
@@ -423,9 +463,8 @@ fn paint_glyph_outline_direct(
         //
         // A unit font size under a text matrix of scale 18 gives `path_scale`
         // 0.001, so a `0.3 w` stroke was painted 300 glyph units — 0.3 em,
-        // about 5.4 pt — wide, and the page carried far more ink than MuPDF
-        // and pdfium paint. Dividing the text-matrix scale back out brings it
-        // between the two engines.
+        // about 5.4 pt — wide. Dividing the text-matrix scale back out gives
+        // the width the file states.
         let tm = &gs.text_matrix;
         let tm_scale = (tm.a * tm.d - tm.b * tm.c).abs().sqrt();
         let glyph_to_user = (path_scale * tm_scale).abs().max(1e-6);
@@ -441,14 +480,9 @@ fn paint_glyph_outline_direct(
         {
             None
         } else {
-            tiny_skia::StrokeDash::new(
-                gs.dash_pattern
-                    .0
-                    .iter()
-                    .map(|d| d / glyph_to_user)
-                    .collect(),
-                gs.dash_pattern.1 / glyph_to_user,
-            )
+            let width = gs.line_width / glyph_to_user;
+            let scale = 1.0 / glyph_to_user;
+            crate::rendering::path_rasterizer::stroke_dash(gs, scale, path, width, transform)
         };
         tiny_skia::Stroke {
             width: gs.line_width / glyph_to_user,
@@ -509,23 +543,64 @@ fn paint_glyph_outline_direct(
 }
 
 thread_local! {
-    /// The rows [`rows_inked_by`] has seen glyphs drawn in, first and last.
-    static INKED_ROWS: std::cell::Cell<(f32, f32)> =
-        const { std::cell::Cell::new((f32::INFINITY, f32::NEG_INFINITY)) };
+    /// The rows [`rows_inked_by`] has seen glyphs drawn in.
+    static INKED_ROWS: std::cell::Cell<DeviceRows> = const { std::cell::Cell::new(NO_ROWS) };
+    /// Whether glyphs are only looked at for the rows they would mark.
+    static IS_LOOKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The device rows the glyphs that `draw` paints on this thread can touch,
-/// first and last: never too few. The first is over the last when it paints
-/// none.
-pub(crate) fn rows_inked_by(draw: impl FnOnce()) -> (f32, f32) {
-    let outer = INKED_ROWS.replace((f32::INFINITY, f32::NEG_INFINITY));
+/// The device rows the glyphs that `draw` paints on this thread can touch:
+/// never too few.
+///
+/// What `draw` paints on is not the page: there, glyphs are not knocked out, and the
+/// backdrop of the page's own takes nothing from it.
+pub(crate) fn rows_inked_by(draw: impl FnOnce()) -> DeviceRows {
+    let outer = INKED_ROWS.replace(NO_ROWS);
+    let no_knockout = TextKnockoutGuard::begin(false);
     draw();
+    drop(no_knockout);
+    let inked = INKED_ROWS.get();
+    INKED_ROWS.set(both_rows(outer, inked));
+    inked
+}
+
+/// While alive, glyphs are only looked at; also when what draws them unwinds, those after
+/// it are painted again.
+struct OnlyLooking {
+    was_looking: bool,
+    /// The dashes are taken by the glyphs that are painted.
+    _dashes: super::path_rasterizer::DashesKept,
+}
+
+impl OnlyLooking {
+    fn begin() -> Self {
+        Self {
+            was_looking: IS_LOOKING.replace(true),
+            _dashes: super::path_rasterizer::DashesKept::begin(),
+        }
+    }
+}
+
+impl Drop for OnlyLooking {
+    fn drop(&mut self) {
+        IS_LOOKING.set(self.was_looking);
+    }
+}
+
+/// [`rows_inked_by`] of a `draw` that is still to come: here it paints nothing.
+pub(crate) fn rows_to_be_inked_by(draw: impl FnOnce()) -> DeviceRows {
+    let outer = INKED_ROWS.replace(NO_ROWS);
+    let _looking = OnlyLooking::begin();
+    // What knocks out what is for the glyphs that are painted.
+    let no_knockout = TextKnockoutGuard::begin(false);
+    draw();
+    drop(no_knockout);
     INKED_ROWS.replace(outer)
 }
 
 /// Note the rows of `canvas` the glyph `path` can touch, for
-/// [`rows_inked_by`]. False when it lies wholly outside the canvas and there
-/// is nothing to paint.
+/// [`rows_inked_by`]. False when there is nothing to paint: the glyph lies wholly
+/// outside the canvas, or is only looked at.
 fn note_inked_rows(
     path: &tiny_skia::Path,
     stroke: Option<&tiny_skia::Stroke>,
@@ -547,9 +622,8 @@ fn note_inked_rows(
     if right < 0.0 || bottom < 0.0 || left > canvas.width() as f32 || top > canvas.height() as f32 {
         return false;
     }
-    let (first, last) = INKED_ROWS.get();
-    INKED_ROWS.set((first.min(top), last.max(bottom)));
-    true
+    INKED_ROWS.set(both_rows(INKED_ROWS.get(), (top, bottom)));
+    !IS_LOOKING.get()
 }
 
 /// The page-sized stroke coverage and fill mask a fill-and-stroke glyph
@@ -1735,6 +1809,109 @@ enum ByCode {
     AlreadyDrawn,
 }
 
+/// A glyph the shaper drew a string with.
+struct ShapedGlyph {
+    glyph_id: u32,
+    /// Where the characters it stands for begin, in bytes of the string.
+    cluster: usize,
+    x_advance: i32,
+    x_offset: i32,
+    y_offset: i32,
+}
+
+/// The most characters shaped at once. A font may have the shaper make 256 glyphs of
+/// one character, and a character that joins the cluster before it has all of that
+/// cluster gone through: a string as long as the file likes is shaped in pieces.
+const MAX_SHAPED_CHARS: usize = 1_024;
+/// The most glyphs drawn for one of these pieces.
+const MAX_GLYPHS_OF_A_PIECE: usize = 4 * MAX_SHAPED_CHARS;
+
+/// The next piece of `text` to shape: all of it, or as far as the last space in the second
+/// half of what may be shaped at once, and all that may be where there is none.
+fn piece_to_shape(text: &str) -> &str {
+    let Some((end, _)) = text.char_indices().nth(MAX_SHAPED_CHARS) else {
+        return text;
+    };
+    let half = text.floor_char_boundary(end / 2);
+    match text[half..end].rfind(' ') {
+        Some(space) => &text[..half + space + 1],
+        None => &text[..end],
+    }
+}
+
+/// The glyphs of `text` in `font`, left to right.
+///
+/// §9.4.3: glyphs shown by one string are positioned by the PDF widths
+/// exactly as if each were shown on its own, so the font's optional
+/// ligatures and kerning, which would merge or move them, are off.
+/// Required substitutions (Arabic joining, `rlig`) and mark
+/// positioning stay: a substitute system font needs them to draw the
+/// glyphs the text names.
+fn shape_text(
+    font: &harfrust::Font,
+    kept_plans: Option<&ShapePlans>,
+    text: &str,
+) -> std::result::Result<Vec<ShapedGlyph>, String> {
+    const NOT_IN_PDF: [&[u8; 4]; 5] = [b"liga", b"clig", b"dlig", b"hlig", b"kern"];
+    let features: Vec<harfrust::Feature> = NOT_IN_PDF
+        .iter()
+        .map(|t| harfrust::Feature::new(harfrust::Tag::new(t), 0, ..))
+        .collect();
+    // The script of a string with a Chinese character is given, for its glyphs.
+    let script = text
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        .then(|| harfrust::Script::from_iso15924_tag(harfrust::Tag::new(b"Hani")))
+        .flatten();
+    let shaper = harfrust::ShaperFont::new(font);
+    let mut shaped = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let piece = piece_to_shape(&text[start..]);
+        let mut buffer = harfrust::Buffer::new();
+        buffer.push_str(piece);
+        if script.is_some() {
+            buffer.set_script(script);
+        }
+        buffer.set_direction(harfrust::Direction::LeftToRight);
+        // What is not set yet — the script of other text, the language — so that the
+        // shaper picks the rules for it.
+        buffer.guess_segment_properties();
+        let plan = match kept_plans {
+            Some(plans) => plans.plan(font, &buffer, &features),
+            None => Arc::new(shape_plan(font, &buffer, &features)),
+        };
+        let options = harfrust::ShapeOptions::new()
+            .features(&features)
+            .plan(Some(&plan));
+        // The direction is set above, the one input shaping refuses to run
+        // without; any other refusal is reported, not drawn around.
+        harfrust::shape(&shaper, &mut buffer, options).map_err(|e| format!("{e:?}"))?;
+        let (info, pos) = (buffer.glyph_infos(), buffer.glyph_positions());
+        if info.len() > MAX_GLYPHS_OF_A_PIECE {
+            crate::extractors::warnings::report_content_skipped(format!(
+                "a font makes {} glyphs of a part of a text; the first {MAX_GLYPHS_OF_A_PIECE} \
+                 are drawn",
+                info.len()
+            ));
+        }
+        shaped.extend(
+            info.iter()
+                .zip(pos)
+                .take(MAX_GLYPHS_OF_A_PIECE)
+                .map(|(glyph, at)| ShapedGlyph {
+                    glyph_id: glyph.glyph_id,
+                    cluster: start + glyph.cluster as usize,
+                    x_advance: at.x_advance,
+                    x_offset: at.x_offset,
+                    y_offset: at.y_offset,
+                }),
+        );
+        start += piece.len();
+    }
+    Ok(shaped)
+}
+
 /// The glyphs of the codes the shaper found no glyph for, or not for all their
 /// characters.
 ///
@@ -1747,7 +1924,7 @@ enum ByCode {
 /// `glyph_spans` holds, for each glyph, the first character of its cluster and
 /// how many the cluster covers. The run is shaped left to right.
 fn glyphs_by_code(
-    info: &[harfrust::GlyphInfo],
+    info: &[ShapedGlyph],
     glyph_spans: &[(usize, usize, bool)],
     text: &str,
     char_origins: &[CharOrigin],
@@ -1867,7 +2044,7 @@ impl TextRasterizer {
         _resources: &Object,
         _doc: &PdfDocument,
         clip_mask: Option<&tiny_skia::Mask>,
-        font_cache: &HashMap<String, Arc<crate::fonts::FontInfo>>,
+        font_cache: &super::scope::Fonts,
     ) -> Result<f32> {
         // Table 137's non-separable modes: paint in Normal into a scratch
         // pixmap and compose it per pixel (§11.6.3: a recognised /BM name
@@ -1876,20 +2053,21 @@ impl TextRasterizer {
             let mut normal = gs.clone();
             normal.blend_mode = "Normal".to_string();
             let mut advance = Ok(0.0);
+            hold_text_knockout_backdrop(pixmap);
             crate::rendering::paint_with_nonsep_blend(pixmap, mode, |scratch| {
-                // The scratch is not the page: knockout is suspended in it.
-                let _no_knockout = TextKnockoutGuard::begin(false);
-                advance = self.render_text(
-                    scratch,
-                    text,
-                    base_transform,
-                    &normal,
-                    color_override,
-                    _resources,
-                    _doc,
-                    clip_mask,
-                    font_cache,
-                );
+                rows_inked_by(|| {
+                    advance = self.render_text(
+                        scratch,
+                        text,
+                        base_transform,
+                        &normal,
+                        color_override,
+                        _resources,
+                        _doc,
+                        clip_mask,
+                        font_cache,
+                    );
+                })
             });
             return advance;
         }
@@ -2315,7 +2493,7 @@ impl TextRasterizer {
         &self,
         text: &[u8],
         gs: &GraphicsState,
-        font_cache: &HashMap<String, Arc<crate::fonts::FontInfo>>,
+        font_cache: &super::scope::Fonts,
     ) -> f32 {
         let font_info = gs
             .font_name
@@ -2331,7 +2509,7 @@ impl TextRasterizer {
         &self,
         array: &[TextElement],
         gs: &GraphicsState,
-        font_cache: &HashMap<String, Arc<crate::fonts::FontInfo>>,
+        font_cache: &super::scope::Fonts,
     ) -> f32 {
         let font_info = gs
             .font_name
@@ -2382,27 +2560,28 @@ impl TextRasterizer {
         resources: &Object,
         doc: &PdfDocument,
         clip_mask: Option<&tiny_skia::Mask>,
-        font_cache: &HashMap<String, Arc<crate::fonts::FontInfo>>,
+        font_cache: &super::scope::Fonts,
     ) -> Result<f32> {
         // As in `render_text`: Table 137's modes compose from a scratch.
         if let Some(mode) = crate::rendering::pdf_blend_mode_is_nonseparable(&gs.blend_mode) {
             let mut normal = gs.clone();
             normal.blend_mode = "Normal".to_string();
             let mut advance = Ok(0.0);
+            hold_text_knockout_backdrop(pixmap);
             crate::rendering::paint_with_nonsep_blend(pixmap, mode, |scratch| {
-                // The scratch is not the page: knockout is suspended in it.
-                let _no_knockout = TextKnockoutGuard::begin(false);
-                advance = self.render_tj_array(
-                    scratch,
-                    array,
-                    base_transform,
-                    &normal,
-                    color_override,
-                    resources,
-                    doc,
-                    clip_mask,
-                    font_cache,
-                );
+                rows_inked_by(|| {
+                    advance = self.render_tj_array(
+                        scratch,
+                        array,
+                        base_transform,
+                        &normal,
+                        color_override,
+                        resources,
+                        doc,
+                        clip_mask,
+                        font_cache,
+                    );
+                })
             });
             return advance;
         }
@@ -2806,53 +2985,10 @@ impl TextRasterizer {
             units_per_em = ttf_face_ref.units_per_em() as f32;
         }
 
-        // 2. Buffer setup
-        let mut buffer = harfrust::Buffer::new();
-        buffer.push_str(text);
-
-        // Explicitly set script and direction for better CJK shaping
-        if text
-            .chars()
-            .any(|c| (c as u32) >= 0x4E00 && (c as u32) <= 0x9FFF)
-        {
-            if let Some(script) = harfrust::Script::from_iso15924_tag(harfrust::Tag::new(b"Hani")) {
-                buffer.set_script(Some(script));
-            }
-        }
-        buffer.set_direction(harfrust::Direction::LeftToRight);
-        // Fill in any still-unset segment properties (script for non-CJK,
-        // language) so the shaper picks the right GSUB/GPOS rules. The
-        // explicit direction and CJK script set above are preserved.
-        buffer.guess_segment_properties();
-
-        // 3. Shape the text
-        //
-        // §9.4.3: glyphs shown by one string are positioned by the PDF widths
-        // exactly as if each were shown on its own, so the font's optional
-        // ligatures and kerning, which would merge or move them, are off.
-        // Required substitutions (Arabic joining, `rlig`) and mark
-        // positioning stay: a substitute system font needs them to draw the
-        // glyphs the text names.
-        const NOT_IN_PDF: [&[u8; 4]; 5] = [b"liga", b"clig", b"dlig", b"hlig", b"kern"];
-        let features: Vec<harfrust::Feature> = NOT_IN_PDF
-            .iter()
-            .map(|t| harfrust::Feature::new(harfrust::Tag::new(t), 0, ..))
-            .collect();
-        let shaper = harfrust::ShaperFont::new(font_ref);
-        let plan = match kept_plans {
-            Some(plans) => plans.plan(font_ref, &buffer, &features),
-            None => Arc::new(shape_plan(font_ref, &buffer, &features)),
-        };
-        let options = harfrust::ShapeOptions::new()
-            .features(&features)
-            .plan(Some(&plan));
-        // The direction is set above, the one input shaping refuses to run
-        // without; any other refusal is reported, not drawn around.
-        harfrust::shape(&shaper, &mut buffer, options).map_err(|e| {
-            Error::InvalidPdf(format!("text of '{pdf_font_name}' could not be shaped: {e:?}"))
+        // 2. Shape the text
+        let info = shape_text(font_ref, kept_plans, text).map_err(|e| {
+            Error::InvalidPdf(format!("text of '{pdf_font_name}' could not be shaped: {e}"))
         })?;
-        let info = buffer.glyph_infos();
-        let pos = buffer.glyph_positions();
 
         let scale = font_size / units_per_em;
         log::debug!(
@@ -2931,11 +3067,17 @@ impl TextRasterizer {
         let mut glyph_spans: Vec<(usize, usize, bool)> = vec![(0, 1, true); info.len()];
         let mut next_other_cluster = text.len();
         for i in (0..info.len()).rev() {
-            let cluster = info[i].cluster as usize;
+            let cluster = info[i].cluster;
             if let Some(next) = info.get(i + 1) {
-                if next.cluster as usize != cluster {
-                    next_other_cluster = next.cluster as usize;
+                if next.cluster != cluster {
+                    next_other_cluster = next.cluster;
                 }
+            }
+            if info.get(i + 1).is_some_and(|next| next.cluster == cluster) {
+                let (first, count, _) = glyph_spans[i + 1];
+                let head = i == 0 || info[i - 1].cluster != cluster;
+                glyph_spans[i] = (first, count, head);
+                continue;
             }
             let first = char_starts.binary_search(&cluster).unwrap_or(0);
             let count = match text.get(cluster..next_other_cluster) {
@@ -2946,10 +3088,19 @@ impl TextRasterizer {
             glyph_spans[i] = (first, count, head);
         }
         let mut char_shaped = vec![0.0_f32; n_chars];
-        for (i, &(first, count, _)) in glyph_spans.iter().enumerate() {
-            let share = pos[i].x_advance.max(0) as f32 / count as f32;
-            for slot in char_shaped.iter_mut().skip(first).take(count) {
-                *slot += share;
+        let mut share = 0.0_f32;
+        for (i, &(first, count, head)) in glyph_spans.iter().enumerate() {
+            if head {
+                share = 0.0;
+            }
+            share += info[i].x_advance.max(0) as f32 / count as f32;
+            if info
+                .get(i + 1)
+                .is_none_or(|next| next.cluster != info[i].cluster)
+            {
+                for slot in char_shaped.iter_mut().skip(first).take(count) {
+                    *slot += share;
+                }
             }
         }
         let starts_code = |c: usize| c == 0 || char_origins[c - 1].index != char_origins[c].index;
@@ -3009,7 +3160,7 @@ impl TextRasterizer {
             font_id.is_none() && f.subtype == "TrueType" && f.embedded_font_data.is_some()
         });
         let by_code = match own_truetype {
-            Some(f) => glyphs_by_code(info, &glyph_spans, text, char_origins, |code| {
+            Some(f) => glyphs_by_code(&info, &glyph_spans, text, char_origins, |code| {
                 f.simple_truetype_gid(ttf_face_ref, code)
                     .or_else(|| f.bullet_gid_for_unused(ttf_face_ref, code))
             }),
@@ -3022,7 +3173,7 @@ impl TextRasterizer {
         // 5. Iterate through shaped glyphs
         for i in 0..info.len() {
             let glyph_id = info[i].glyph_id;
-            let cluster = info[i].cluster as usize;
+            let cluster = info[i].cluster;
 
             // Get character at this cluster (byte offset)
             let char_at_pos = text[cluster..].chars().next().unwrap_or(' ');
@@ -3084,12 +3235,12 @@ impl TextRasterizer {
                 }
             } else {
                 // No FontInfo, use shaped advance
-                pos[i].x_advance as f32 / font_size * 1000.0
+                info[i].x_advance as f32 / font_size * 1000.0
             };
 
             let x_advance = pdf_width * font_size / 1000.0;
-            let x_offset = pos[i].x_offset as f32 / units_per_em * font_size;
-            let y_offset = pos[i].y_offset as f32 / units_per_em * font_size;
+            let x_offset = info[i].x_offset as f32 / units_per_em * font_size;
+            let y_offset = info[i].y_offset as f32 / units_per_em * font_size;
 
             let mut x_advance_override: Option<f32> = None;
 
@@ -3177,7 +3328,7 @@ impl TextRasterizer {
                     // The one stand-in is wider than most fonts it is drawn
                     // for: a glyph wider than the document's width for it
                     // would run into the next.
-                    let natural_width = pos[i].x_advance as f32 / units_per_em * 1000.0;
+                    let natural_width = info[i].x_advance as f32 / units_per_em * 1000.0;
                     let fit = if has_stand_in && pdf_width > 0.0 && natural_width > pdf_width {
                         pdf_width / natural_width
                     } else {

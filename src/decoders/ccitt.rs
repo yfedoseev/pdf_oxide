@@ -391,6 +391,13 @@ fn transition_buffer(width: u16) -> Result<Vec<u16>> {
     Ok(transitions)
 }
 
+/// Whether a row has more colour changes than its width has room for, twice
+/// over: runs of no length leave the row where it is, and with enough of them
+/// it would take all the data there is.
+fn has_too_many_changes(row: &[u16], width: u16) -> bool {
+    row.len() > 2 * usize::from(width) + 2
+}
+
 /// Decode one Group 3 1-D (Modified Huffman) row: runs alternate white→black
 /// from the left edge, each a make-up+terminating MH code. Pushes color-flip
 /// columns (first run white) into `current`, matching the G4 row contract so the
@@ -399,7 +406,7 @@ fn decode_row_g3_1d(reader: &mut BitReader, width: u16, current: &mut Vec<u16>) 
     let mut a0: u16 = 0;
     let mut white = true;
     let mut any = false;
-    while a0 < width {
+    while a0 < width && !has_too_many_changes(current, width) {
         let run = match read_run(reader, white) {
             Some(v) => v,
             // The run tables can't read an EOL/EOFB or fill: a clean line ends
@@ -499,13 +506,20 @@ impl<'a> BitReader<'a> {
         if n > 16 || self.bit + n as usize > self.data.len() * 8 {
             return None;
         }
-        let mut v: u16 = 0;
-        for i in 0..n as usize {
-            let bp = self.bit + i;
-            let bit = (self.data[bp / 8] >> (7 - (bp % 8))) & 1;
-            v = (v << 1) | bit as u16;
+        // Up to 16 bits, from any place in a byte, lie in three bytes. One past
+        // the end counts as zero, and the check above keeps it out of the result.
+        let byte = self.bit / 8;
+        let mut word: u32 = 0;
+        for i in 0..3 {
+            word = (word << 8) | self.data.get(byte + i).copied().unwrap_or(0) as u32;
         }
-        Some(v)
+        let shift = 24 - (self.bit % 8) - n as usize;
+        u16::try_from((word >> shift) & ((1u32 << n) - 1)).ok()
+    }
+
+    /// Number of bits between the cursor and the end of the data.
+    fn remaining(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.bit)
     }
 
     fn consume(&mut self, n: u8) {
@@ -585,18 +599,21 @@ fn read_mode(reader: &mut BitReader) -> Option<Mode> {
 /// Read one Modified-Huffman run length for the given color (accumulating
 /// make-up codes until a terminating code `< 64`).
 fn read_run(reader: &mut BitReader, white: bool) -> Option<u16> {
-    let table = if white { WHITE_CODES } else { BLACK_CODES };
+    let table = if white { &WHITE_LOOKUP } else { &BLACK_LOOKUP };
     let mut sum: u16 = 0;
     loop {
-        let mut n = None;
-        for &(len, code, val) in table {
-            if reader.peek(len) == Some(code) {
-                reader.consume(len);
-                n = Some(val);
-                break;
-            }
+        // Every code costs one read of the table, also those at the end of its
+        // list. With less than a full window left the missing bits are taken as
+        // zero, and a code that reaches into them is not in the data.
+        let avail = u8::try_from(reader.remaining())
+            .unwrap_or(u8::MAX)
+            .min(MAX_RUN_CODE_BITS);
+        let window = reader.peek(avail)? << (MAX_RUN_CODE_BITS - avail);
+        let (len, n) = table[window as usize];
+        if len == 0 || len > avail {
+            return None;
         }
-        let n = n?;
+        reader.consume(len);
         sum = sum.checked_add(n)?;
         if n < 64 {
             return Some(sum);
@@ -759,7 +776,7 @@ fn decode_row_g4(
             Mode::Eof => return RowStatus::EndOfBlock,
         }
         start_of_row = false;
-        if a0 >= width {
+        if a0 >= width || has_too_many_changes(current, width) {
             break;
         }
     }
@@ -825,6 +842,40 @@ static BLACK_CODES: &[(u8, u16, u16)] = &[
     (13,0b0000001101100,512),(13,0b0000001101101,576),(13,0b0000001110010,896),(13,0b0000001110011,960),
     (13,0b0000001110100,1024),(13,0b0000001110101,1088),(13,0b0000001110110,1152),(13,0b0000001110111,1216),
 ];
+
+/// Width in bits of the longest run code in either list (black make-up codes).
+const MAX_RUN_CODE_BITS: u8 = 13;
+
+/// Direct-lookup form of a run-code list. The index is the next
+/// [`MAX_RUN_CODE_BITS`] bits of the stream; the entry is the
+/// `(len_bits, run_length)` of the single code that begins those bits, or
+/// `(0, 0)` when no code does. Because the lists are prefix-free, an entry is
+/// the same answer a first-match walk over the list gives.
+type RunLookup = [(u8, u16); 1 << MAX_RUN_CODE_BITS];
+
+/// Build the [`RunLookup`] of a code list. Runs in the compiler, not at
+/// start-up.
+const fn run_lookup(codes: &[(u8, u16, u16)]) -> RunLookup {
+    let mut table = [(0u8, 0u16); 1 << MAX_RUN_CODE_BITS];
+    let mut i = 0;
+    while i < codes.len() {
+        let (len, code, run) = codes[i];
+        // The code sits at the top of the window; fill in every value the
+        // bits below it can take.
+        let tail_bits = MAX_RUN_CODE_BITS - len;
+        let first = (code as usize) << tail_bits;
+        let mut tail = 0;
+        while tail < (1usize << tail_bits) {
+            table[first + tail] = (len, run);
+            tail += 1;
+        }
+        i += 1;
+    }
+    table
+}
+
+static WHITE_LOOKUP: RunLookup = run_lookup(WHITE_CODES);
+static BLACK_LOOKUP: RunLookup = run_lookup(BLACK_CODES);
 
 #[cfg(test)]
 #[path = "_tests/ccitt__tests.rs"]

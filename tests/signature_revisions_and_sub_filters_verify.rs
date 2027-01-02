@@ -262,3 +262,37 @@ fn test_gap_that_is_not_the_signatures_own_contents_is_invalid() {
     let r = verifier().verify(&altered, &dict, &contents).unwrap();
     assert_eq!(r.status, VerificationStatus::Invalid, "{r:?}");
 }
+
+/// A signature over other bytes than the file has says that the file was modified; one that
+/// does not verify for another reason does not.
+#[test]
+fn test_altered_signed_bytes_are_a_modification() {
+    let pdf = unsigned();
+    for sub_filter in [
+        SignatureSubFilter::Pkcs7Detached,
+        SignatureSubFilter::Pkcs7Sha1,
+    ] {
+        let signed = sign(&pdf, sub_filter);
+        let (signature, contents) = appended_signature(&signed, pdf.len());
+        let result = |file: &[u8], contents: &[u8]| {
+            let result = verifier().verify(file, &signature, contents).unwrap();
+            (result.status, result.document_modified)
+        };
+        assert!(!result(&signed, &contents).1, "{sub_filter:?}");
+        let mut altered = signed.clone();
+        let at = signed.windows(6).position(|w| w == b"Signed").unwrap();
+        altered[at] = b's';
+        let invalid = VerificationStatus::Invalid;
+        assert_eq!(result(&altered, &contents), (invalid, true), "{sub_filter:?}");
+        // The signature value is the last of the signer's entries: with another last byte
+        // the document is the one that was signed, and the signature is wrong.
+        let end = contents.iter().rposition(|&byte| byte != 0).unwrap();
+        let mut forged = signed.clone();
+        let key = b"/Contents <";
+        let at = signed.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+        let digit = &mut forged[at + 2 * end + 1];
+        *digit = if *digit == b'1' { b'2' } else { b'1' };
+        let (_, contents) = appended_signature(&forged, pdf.len());
+        assert_eq!(result(&forged, &contents), (invalid, false), "{sub_filter:?}");
+    }
+}

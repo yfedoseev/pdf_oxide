@@ -270,6 +270,7 @@ fn ordered(text: &str, x: f32, y: f32, w: f32, size: f32, rise: f32) -> OrderedT
             font_size: size,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: rise,
             ..Default::default()
         },

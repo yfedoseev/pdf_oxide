@@ -29,6 +29,11 @@ fn document() -> Vec<u8> {
         "<< /Type /Filespec /DOS (B.TXT) /EF << /DOS 9 0 R >> >>".to_string(),
         stream("dos only"),
     ];
+    file(&objects)
+}
+
+/// A file of `objects`, numbered from 1; the catalog is the first.
+fn file(objects: &[String]) -> Vec<u8> {
     let mut pdf = b"%PDF-1.7\n".to_vec();
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {
@@ -59,4 +64,38 @@ fn test_attachment_annotation_and_platform_stream_files_are_extracted() {
         ],
         "the annotation's /DOS file is missing, or the tree's file is repeated"
     );
+}
+
+/// A list of annotations that every page names is read once, and each annotation of it.
+#[cfg(feature = "test-support")]
+#[test]
+fn test_a_list_of_annotations_that_many_pages_share_is_read_once() {
+    use pdf_oxide::work::{count, reset, Work};
+    const PAGES: usize = 200;
+    const ANNOTATIONS: usize = 200;
+    let first = 5 + PAGES;
+    let refs = |from: usize, n: usize| -> String {
+        (from..from + n).map(|id| format!("{id} 0 R ")).collect()
+    };
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{}] /Count {PAGES} >>", refs(5, PAGES)),
+        format!("[{}]", refs(first, ANNOTATIONS)),
+        stream("shared"),
+    ];
+    objects.extend((0..PAGES).map(|_| {
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots 3 0 R >>".to_string()
+    }));
+    objects.extend((0..ANNOTATIONS).map(|_| {
+        "<< /Type /Annot /Subtype /FileAttachment /Rect [0 0 9 9] \
+         /FS << /Type /Filespec /F (a.txt) /EF << /F 4 0 R >> >> >>"
+            .to_string()
+    }));
+    let doc = PdfDocument::from_bytes(file(&objects)).unwrap();
+    doc.page_count().unwrap();
+    reset();
+    let files = doc.extract_embedded_files().unwrap();
+    assert_eq!(files, [("a.txt".to_string(), b"shared".to_vec())]);
+    let copies = count(Work::ObjectCopies);
+    assert!(copies < 5 * (PAGES + ANNOTATIONS), "{copies} objects copied");
 }

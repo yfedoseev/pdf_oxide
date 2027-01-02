@@ -318,6 +318,11 @@ impl StreamingRow {
     }
 }
 
+/// How much of a page the header may take to be drawn again on each page of its table.
+/// With a taller one, a table of many rows would be mostly headers, and where it leaves
+/// no room for a row, would never end.
+const MAX_REPEATED_HEADER_SHARE: f32 = 0.5;
+
 /// Streaming table handle. Created by
 /// `FluentPageBuilder::streaming_table`; consumed by `finish()`.
 ///
@@ -334,6 +339,8 @@ pub struct StreamingTable<'a> {
     origin_x: f32,
     /// Whether the header has been drawn on the current page.
     header_drawn: bool,
+    /// The height of the header, once it was drawn.
+    header_height: f32,
     /// State machine for `TableMode::Sample`.
     sample_state: SampleState,
     /// Buffered rows waiting for a rowspan group to complete.
@@ -380,6 +387,7 @@ impl<'a> StreamingTable<'a> {
             total_width,
             origin_x,
             header_drawn: false,
+            header_height: 0.0,
             sample_state,
             rowspan_buf: Vec::new(),
             rowspan_remaining: 0,
@@ -606,6 +614,10 @@ impl<'a> StreamingTable<'a> {
             wrapped.push(lines);
         }
 
+        if is_header {
+            self.header_height = top_pad + bot_pad + (max_lines as f32) * line_height;
+        }
+
         self.draw_row_from(&wrapped, is_header, 0, max_lines, top_pad, bot_pad, line_height)
     }
 
@@ -621,6 +633,7 @@ impl<'a> StreamingTable<'a> {
         bot_pad: f32,
         line_height: f32,
     ) {
+        let mut is_on_a_new_page = false;
         loop {
             let remaining_lines = max_lines - line_start;
             // For the very first segment use top_pad; subsequent continuation
@@ -648,11 +661,18 @@ impl<'a> StreamingTable<'a> {
                 0
             };
 
-            if lines_fit == 0 {
+            if lines_fit == 0 && !is_on_a_new_page {
                 // Not even one line fits; page-break first then retry.
                 self.do_page_break_for_row(is_header);
+                is_on_a_new_page = true;
                 continue;
             }
+            // A line that does not fit on a page of its own is set there all the same:
+            // on the next page there would be no more room for it.
+            let (lines_fit, avail) = match lines_fit {
+                0 => (1, top_pad + line_height),
+                fit => (fit, avail),
+            };
 
             // Draw a partial segment that consumes all available space on
             // the current page.
@@ -666,15 +686,19 @@ impl<'a> StreamingTable<'a> {
                 line_height,
             );
             line_start += lines_fit;
+            if line_start == max_lines {
+                return;
+            }
 
             // Page break and continue with the remaining lines.
             self.do_page_break_for_row(is_header);
+            is_on_a_new_page = true;
         }
     }
 
     /// Break to a new page, rebind column geometry, and optionally redraw the
-    /// header (when `repeat_header` is true and we're not drawing the header
-    /// itself).
+    /// header (when `repeat_header` is true, we're not drawing the header
+    /// itself, and it takes no more than a part of the page).
     fn do_page_break_for_row(&mut self, is_header: bool) {
         self.page.new_page_same_size_inplace();
         self.origin_x = self.page.cursor_x();
@@ -686,7 +710,8 @@ impl<'a> StreamingTable<'a> {
         self.column_x[self.config.columns.len()] = cursor;
         self.total_width = cursor - self.origin_x;
 
-        if self.config.repeat_header && !is_header {
+        let room = self.page.remaining_space() * MAX_REPEATED_HEADER_SHARE;
+        if self.config.repeat_header && !is_header && self.header_height <= room {
             self.draw_header();
         }
     }

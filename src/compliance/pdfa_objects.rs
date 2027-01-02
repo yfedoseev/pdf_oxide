@@ -5,7 +5,7 @@
 //! Clause numbers are those of ISO 19005-1 for part 1 and ISO 19005-2 for
 //! parts 2 and 3 (part 3 takes part 2's clauses and adds §6.8).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use super::object_rules::{self, FontUse};
 use super::resources::{resolve_dict, ResourceWalk, SharedDict};
@@ -13,8 +13,6 @@ use super::types::{ComplianceError, ErrorCode, PdfALevel, PdfAPart, ValidationRe
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::object::{Object, ObjectRef};
-
-type Dict = HashMap<String, Object>;
 
 fn part1(level: PdfALevel) -> bool {
     level.part() == PdfAPart::Part1
@@ -129,19 +127,28 @@ pub(crate) fn validate_font_programs(
         result.add_error(unreadable(place, "font programs"));
     }
     for font in &fonts {
-        check_tables(font, level, result);
+        check_tables(document, font, level, result);
         check_truetype_encoding(document, font, level, result);
         check_cmap(document, font, level, result);
     }
     Ok(())
 }
 
-fn program_data(font: &FontUse) -> Option<std::result::Result<Vec<u8>, String>> {
-    let (_, stream) = font.program.as_ref()?;
-    Some(stream.decode_stream_data().map_err(|e| e.to_string()))
+fn program_data(
+    document: &PdfDocument,
+    font: &FontUse,
+) -> Option<std::result::Result<Vec<u8>, String>> {
+    let (key, _) = font.program.as_ref()?;
+    let stream = font.descriptor.as_ref()?.get(*key)?;
+    Some(document.stream_data_at(stream).map_err(|e| e.to_string()))
 }
 
-fn check_tables(font: &FontUse, level: PdfALevel, result: &mut ValidationResult) {
+fn check_tables(
+    document: &PdfDocument,
+    font: &FontUse,
+    level: PdfALevel,
+    result: &mut ValidationResult,
+) {
     let Some((key, stream)) = &font.program else {
         return;
     };
@@ -154,7 +161,7 @@ fn check_tables(font: &FontUse, level: PdfALevel, result: &mut ValidationResult)
         return;
     }
     let base = font.base_font().to_string();
-    let data = match program_data(font) {
+    let data = match program_data(document, font) {
         Some(Ok(d)) => d,
         Some(Err(e)) => {
             result.add_error(unreadable(
@@ -230,16 +237,16 @@ fn check_truetype_encoding(
     let base = font.base_font().to_string();
     let at = clause(level, "6.3.7", "6.2.11.6");
     let symbolic = font.flags() & 4 != 0;
-    let encoding = font.font.get("Encoding").and_then(|e| match e {
-        Object::Reference(r) => document.load_object(*r).ok(),
-        other => Some(other.clone()),
-    });
+    let encoding = font
+        .font
+        .get("Encoding")
+        .and_then(|e| document.resolve_shared(e).ok());
     let error = |message: String| {
         ComplianceError::new(ErrorCode::FontInvalidEncoding, message)
             .with_location(&base)
             .with_clause(&at)
     };
-    let program = program_data(font).and_then(|d| d.ok());
+    let program = program_data(document, font).and_then(|d| d.ok());
     let encodings = program.as_deref().and_then(object_rules::cmap_encodings);
     if symbolic {
         if encoding.is_some() {
@@ -266,7 +273,7 @@ fn check_truetype_encoding(
         return;
     }
     let permitted = |n: Option<&str>| matches!(n, Some("MacRomanEncoding" | "WinAnsiEncoding"));
-    match &encoding {
+    match encoding.as_deref() {
         Some(Object::Name(n)) if permitted(Some(n)) => {},
         Some(Object::Dictionary(d))
             if permitted(d.get("BaseEncoding").and_then(Object::as_name)) =>
@@ -328,11 +335,8 @@ fn check_cmap(
         )));
         return;
     };
-    let resolved = match encoding {
-        Object::Reference(r) => document.load_object(*r).ok(),
-        other => Some(other.clone()),
-    };
-    match resolved {
+    let resolved = document.resolve_shared(encoding).ok();
+    match resolved.as_deref() {
         None => result.add_error(unreadable(
             &format!("the /Encoding of Type 0 font {base} ({})", font.location),
             "CMap entries",
@@ -347,7 +351,7 @@ fn check_cmap(
             }
         },
         Some(stream @ Object::Stream { .. }) => {
-            let Object::Stream { dict, .. } = &stream else {
+            let Object::Stream { dict, .. } = stream else {
                 return;
             };
             // An embedded CMap may build on another (§9.7.5.3, /UseCMap); that
@@ -362,7 +366,7 @@ fn check_cmap(
                 }
             }
             let declared = dict.get("WMode").and_then(Object::as_integer).unwrap_or(0);
-            match stream.decode_stream_data() {
+            match document.stream_data_at(encoding) {
                 Ok(data) => {
                     if let Some(written) = cmap_wmode(&data) {
                         if written != declared {
@@ -458,9 +462,10 @@ pub(crate) fn validate_icc_profiles(
                 let Some(entry) = intent.get("DestOutputProfile") else {
                     continue;
                 };
-                let profile = document.resolve_object(entry).unwrap_or(Object::Null);
+                let profile = document.resolve_in_the_clear(entry).ok();
+                let profile = profile.as_deref().unwrap_or(&Object::Null);
                 check_profile(
-                    &profile,
+                    profile,
                     "the GTS_PDFA1 output intent's profile",
                     true,
                     max_major,
@@ -804,7 +809,7 @@ pub fn validate_actions(
     level: PdfALevel,
     result: &mut ValidationResult,
 ) -> Result<()> {
-    use crate::actions::{action_owners, triggers, OwnerKind};
+    use crate::actions::{action_owners, ActionReader, OwnerKind};
     let Object::Dictionary(catalog) = document.catalog()? else {
         return Ok(());
     };
@@ -813,6 +818,7 @@ pub fn validate_actions(
     let page_refs = document.all_page_refs().unwrap_or_default();
     let load = |r| document.load_object_shared(r).ok();
     let mut errors = Vec::new();
+    let mut reader = ActionReader::new(&load);
     for owner in action_owners(&catalog, &page_refs, &load) {
         let whose = owner.kind.describe();
         let widget = owner.kind == OwnerKind::Field
@@ -843,11 +849,16 @@ pub fn validate_actions(
                 .with_clause("6.4.1"),
             );
         }
-        for (trigger, action) in triggers(owner.dict(), &load) {
-            for a in action_chain(&action, &load) {
-                let Some(s) = a.get("S").and_then(Object::as_name) else {
+        for (trigger, action) in reader.triggers(owner.dict()) {
+            // What a trigger reaches twice is reported once.
+            let mut told = HashSet::new();
+            for a in reader.reached(&action) {
+                let Some(s) = a.kind.as_deref() else {
                     continue;
                 };
+                if !told.insert((a.kind.clone(), a.name.clone())) {
+                    continue;
+                }
                 let at = format!("{s} action under {trigger} of {whose}");
                 // Wherever attached and however deep in a /Next chain.
                 if s == "Launch" {
@@ -868,7 +879,7 @@ pub fn validate_actions(
                     },
                     "SetOCGState" | "Trans" | "GoTo3DView" if !p1 => Some(ErrorCode::InvalidAction),
                     "Named" => {
-                        let n = a.get("N").and_then(Object::as_name).unwrap_or("");
+                        let n = a.name.as_deref().unwrap_or("");
                         if matches!(n, "NextPage" | "PrevPage" | "FirstPage" | "LastPage") {
                             None
                         } else {
@@ -899,6 +910,9 @@ pub fn validate_actions(
             }
         }
     }
+    if reader.is_spent() {
+        result.add_error(unreadable("part of the document's actions", "actions"));
+    }
     // RichMedia annotations play media; ISO 32000-1 does not define them.
     let (annots, unread) = object_rules::annotations(document);
     for place in unread {
@@ -919,42 +933,6 @@ pub fn validate_actions(
         result.add_error(e);
     }
     Ok(())
-}
-
-/// The action dictionaries `action` reaches: itself and its `/Next` chain,
-/// each once.
-fn action_chain(action: &Object, load: crate::actions::Load<'_>) -> Vec<Dict> {
-    let mut out = Vec::new();
-    if matches!(action, Object::Array(_)) {
-        return out; // a destination, not an action
-    }
-    let mut seen: HashSet<ObjectRef> = HashSet::new();
-    let mut stack = vec![action.clone()];
-    while let Some(node) = stack.pop() {
-        if out.len() > 4096 {
-            break;
-        }
-        let dict = match node {
-            Object::Dictionary(d) => d,
-            Object::Reference(r) => {
-                if !seen.insert(r) {
-                    continue;
-                }
-                match load(r).as_deref() {
-                    Some(Object::Dictionary(d)) => d.clone(),
-                    _ => continue,
-                }
-            },
-            _ => continue,
-        };
-        match dict.get("Next") {
-            Some(Object::Array(next)) => stack.extend(next.iter().rev().cloned()),
-            Some(next) => stack.push(next.clone()),
-            None => {},
-        }
-        out.push(dict);
-    }
-    out
 }
 
 /// In PDF/A-3 every file specification that embeds a file states its
@@ -1029,10 +1007,14 @@ pub fn validate_af_relationships(
     for (page, a) in annots {
         owners.push((format!("an annotation on page {}", page + 1), a));
     }
+    let mut lists: HashSet<ObjectRef> = HashSet::new();
     for (whose, dict) in owners {
-        if let Some(Object::Array(af)) =
-            dict.get("AF").and_then(|a| document.resolve_object(a).ok())
-        {
+        let Some(af) = dict.get("AF") else { continue };
+        // Pages and annotations may name one list.
+        if af.as_reference().is_some_and(|r| !lists.insert(r)) {
+            continue;
+        }
+        if let Ok(Object::Array(af)) = document.resolve_object(af) {
             for spec in af {
                 specs.push((format!("a file associated with {whose}"), spec));
             }

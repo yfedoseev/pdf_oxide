@@ -22,6 +22,7 @@
 use crate::document::PdfDocument;
 use crate::error::Result;
 use crate::geometry::Rect;
+use crate::layout::first_box_at::{first_box_at, Sides};
 use crate::pipeline::{OrderedTextSpan, ReadingOrderContext, TextPipeline, TextPipelineConfig};
 
 /// Compute the canonical reading-order span sequence for a single page.
@@ -238,17 +239,11 @@ pub(crate) fn page_article_bead_rects(
     page_index: usize,
     spans: &[crate::layout::TextSpan],
 ) -> Option<Vec<Rect>> {
-    let threads = doc.cached_article_threads();
-    if threads.is_empty() {
+    let by_page = doc.article_beads_by_page();
+    if by_page.is_empty() {
         return None;
     }
-    // This page's beads, in `/N` chain order across all threads.
-    let beads: Vec<Rect> = threads
-        .iter()
-        .flat_map(|t| t.beads.iter())
-        .filter(|b| b.page_index == page_index)
-        .map(|b| b.rect)
-        .collect();
+    let beads = by_page.get(&page_index).map_or(&[][..], Vec::as_slice);
     if beads.len() < 2 {
         log::debug!(
             "page {page_index}: article threads not used, {} bead(s) on the page",
@@ -263,17 +258,12 @@ pub(crate) fn page_article_bead_rects(
     if body.is_empty() {
         return None;
     }
-    let inside = |r: &Rect, x: f32, y: f32| {
-        x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height
-    };
-    let covered = body
+    let middles: Vec<(f32, f32)> = body
         .iter()
-        .filter(|s| {
-            let cx = s.bbox.x + s.bbox.width * 0.5;
-            let cy = s.bbox.y + s.bbox.height * 0.5;
-            beads.iter().any(|r| inside(r, cx, cy))
-        })
-        .count();
+        .map(|s| (s.bbox.x + s.bbox.width * 0.5, s.bbox.y + s.bbox.height * 0.5))
+        .collect();
+    let sides: Vec<Sides> = beads.iter().map(Sides::of).collect();
+    let covered = first_box_at(&middles, &sides).iter().flatten().count();
     if (covered as f32) < 0.8 * body.len() as f32 {
         log::debug!(
             "page {page_index}: article threads not used, beads cover {covered} of {} runs",
@@ -299,7 +289,7 @@ pub(crate) fn page_article_bead_rects(
     }
 
     // 4. Order-divergence vs naive geometric (top-to-bottom, left-to-right).
-    let mut geom: Vec<Rect> = beads.clone();
+    let mut geom: Vec<Rect> = beads.to_vec();
     geom.sort_by(|a, b| {
         let y = crate::utils::safe_float_cmp(b.y, a.y); // larger y = higher on page
         if y != std::cmp::Ordering::Equal {
@@ -315,7 +305,7 @@ pub(crate) fn page_article_bead_rects(
         return None;
     }
 
-    Some(beads)
+    Some(beads.to_vec())
 }
 
 /// Build the `ReadingOrderContext` for a page from the document's

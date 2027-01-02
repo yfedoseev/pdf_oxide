@@ -6,6 +6,7 @@ fn seam_span(text: &str, x: f32, y: f32, width: f32, font_size: f32) -> TextSpan
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         text: text.to_string(),
         bbox: crate::geometry::Rect {

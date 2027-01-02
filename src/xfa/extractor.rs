@@ -7,6 +7,7 @@ use crate::decoders::decode_stream;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::object::Object;
+use crate::xfa::parser::check_packet_bytes;
 
 /// XFA data extractor.
 ///
@@ -99,7 +100,8 @@ impl XfaExtractor {
             Object::Array(arr) => {
                 // Array of name/stream pairs
                 // Combine all streams into single XFA document
-                Self::extract_xfa_array(doc, arr)
+                let packets = Self::extract_xfa_packets_from_array(doc, arr)?;
+                Ok(packets.into_iter().flat_map(|(_, data)| data).collect())
             },
             _ => Err(Error::InvalidPdf("XFA entry is neither stream nor array".to_string())),
         }
@@ -185,43 +187,14 @@ impl XfaExtractor {
         }
     }
 
-    /// Extract and combine XFA data from an array of packets.
-    fn extract_xfa_array(doc: &mut PdfDocument, arr: &[Object]) -> Result<Vec<u8>> {
-        let mut combined = Vec::new();
-
-        // Array is [name1, stream1, name2, stream2, ...]
-        let mut i = 0;
-        while i < arr.len() {
-            // Skip the name, get the stream
-            if i + 1 < arr.len() {
-                let stream_obj = Self::resolve_object(doc, &arr[i + 1])?;
-                if let Object::Stream { dict, data } = &stream_obj {
-                    let decoded = Self::decode_stream_data(dict, data)?;
-                    // Each packet is decoded under the decompression limit;
-                    // the packets together are held to it too.
-                    let limit = usize::try_from(crate::decoders::decompression_limit())
-                        .unwrap_or(usize::MAX);
-                    if combined.len().saturating_add(decoded.len()) > limit {
-                        return Err(Error::Decode(format!(
-                            "XFA packets together pass the {} MB decompression limit",
-                            limit / (1024 * 1024)
-                        )));
-                    }
-                    combined.extend_from_slice(&decoded);
-                }
-            }
-            i += 2;
-        }
-
-        Ok(combined)
-    }
-
     /// Extract packets from XFA array with names preserved.
     fn extract_xfa_packets_from_array(
         doc: &mut PdfDocument,
         arr: &[Object],
     ) -> Result<Vec<(String, Vec<u8>)>> {
         let mut packets = Vec::new();
+        // One stream may stand in the array any number of times.
+        let mut read = 0;
 
         // Array is [name1, stream1, name2, stream2, ...]
         let mut i = 0;
@@ -238,6 +211,8 @@ impl XfaExtractor {
                 let stream_obj = Self::resolve_object(doc, &arr[i + 1])?;
                 if let Object::Stream { dict, data } = &stream_obj {
                     let decoded = Self::decode_stream_data(dict, data)?;
+                    read += decoded.len();
+                    check_packet_bytes(read)?;
                     packets.push((name, decoded));
                 }
             }

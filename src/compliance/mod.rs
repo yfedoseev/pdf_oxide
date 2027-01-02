@@ -85,6 +85,7 @@ pub(crate) mod colour_use;
 mod content_use;
 mod converter;
 pub(crate) mod dates;
+mod findings;
 pub(crate) mod object_rules;
 pub(crate) mod pdf_a;
 pub(crate) mod pdf_ua;
@@ -113,3 +114,7 @@ pub use types::{
     ComplianceError, ComplianceStatus, ComplianceWarning, ErrorCode, PdfALevel, PdfAPart,
     ValidationResult, ValidationStats, WarningCode,
 };
+
+#[cfg(test)]
+#[path = "_tests/shared_objects__tests.rs"]
+mod shared_objects_tests;

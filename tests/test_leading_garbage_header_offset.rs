@@ -196,3 +196,56 @@ fn test_linearized_two_trailers_keeps_root_bearing() {
         .expect("two-trailer Linearized PDF (no prefix) must load");
     assert_eq!(doc2.page_count().expect("page_count"), 1);
 }
+
+/// Byte offsets count from the header (§7.5.5). With as many bytes in front of it as lie
+/// between the sections of two revisions, the offset of the newer one, taken from the start
+/// of the file, leads to the older.
+#[test]
+fn test_bytes_before_the_header_do_not_lead_to_an_older_revision() {
+    let mut file = b"%PDF-1.4\n".to_vec();
+    let mut places = [0; 5];
+    let mut put = |file: &mut Vec<u8>, id: usize, body: &str| {
+        places[id] = file.len();
+        file.extend(format!("{id} 0 obj\n{body}\nendobj\n").bytes());
+        places[id]
+    };
+    let text = |text: &str| {
+        let content = format!("BT /F 12 Tf 20 20 Td ({text}) Tj ET");
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len())
+    };
+    let first: Vec<usize> = [
+        (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string()),
+        (
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources \
+             << /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>"
+                .to_string(),
+        ),
+        (4, text("old")),
+    ]
+    .into_iter()
+    .map(|(id, body)| put(&mut file, id, &body))
+    .collect();
+    let older = file.len();
+    file.extend(b"xref\n0 5\n0000000000 65535 f \n");
+    for at in first {
+        file.extend(format!("{at:010} 00000 n \n").bytes());
+    }
+    file.extend(format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{older}\n%%EOF\n").bytes());
+    let changed = put(&mut file, 4, &text("new"));
+    let newer = file.len();
+    file.extend(
+        format!(
+            "xref\n4 1\n{changed:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev {older} >>\n\
+             startxref\n{newer}\n%%EOF\n"
+        )
+        .bytes(),
+    );
+    for before in [0, 5, newer - older, 700] {
+        let mut whole = vec![b'\n'; before];
+        whole.extend(&file);
+        let doc = PdfDocument::from_bytes(whole).expect("opened");
+        assert_eq!(doc.extract_text(0).expect("text").trim(), "new", "{before} bytes before");
+    }
+}

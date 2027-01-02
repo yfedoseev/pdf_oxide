@@ -13,7 +13,17 @@ use super::types::SignatureInfo;
 use super::verifier::SignatureVerifier;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
+use crate::limits::Allowance;
 use crate::object::Object;
+
+/// The most bytes the signature dictionaries of a document come to together. Any
+/// number of fields may name one of them, and each signature listed has its own
+/// copy of its `/Contents` and its strings.
+const MAX_SIGNATURE_BYTES: usize = if cfg!(test) {
+    1024 * 1024
+} else {
+    512 * 1024 * 1024
+};
 
 /// Enumerate every signature dictionary reachable from the document's
 /// AcroForm. Returns an empty vec if the PDF has no AcroForm or no
@@ -25,7 +35,7 @@ pub fn enumerate_signatures(doc: &PdfDocument) -> Result<Vec<SignatureInfo>> {
     // A signature's name, reason and location are encrypted strings (its
     // /Contents is not, §7.6.2): a locked document refuses.
     doc.require_strings_readable()?;
-    let catalog = doc.catalog()?;
+    let catalog = doc.catalog_shared()?;
     let catalog_dict = catalog
         .as_dict()
         .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
@@ -34,7 +44,7 @@ pub fn enumerate_signatures(doc: &PdfDocument) -> Result<Vec<SignatureInfo>> {
         return Ok(Vec::new());
     };
 
-    let acroform = resolve(doc, acroform_ref)?;
+    let acroform = doc.resolve_shared(acroform_ref)?;
     let Some(acroform_dict) = acroform.as_dict() else {
         return Ok(Vec::new());
     };
@@ -42,7 +52,7 @@ pub fn enumerate_signatures(doc: &PdfDocument) -> Result<Vec<SignatureInfo>> {
     let Some(fields_ref) = acroform_dict.get("Fields") else {
         return Ok(Vec::new());
     };
-    let fields_obj = resolve(doc, fields_ref)?;
+    let fields_obj = doc.resolve_shared(fields_ref)?;
     let Some(fields_array) = fields_obj.as_array() else {
         return Ok(Vec::new());
     };
@@ -52,8 +62,19 @@ pub fn enumerate_signatures(doc: &PdfDocument) -> Result<Vec<SignatureInfo>> {
     let file_size = usize::try_from(doc.source_len()).unwrap_or(usize::MAX);
     let mut out = Vec::new();
     let mut entered = std::collections::HashSet::new();
+    let allowance = Allowance::of(MAX_SIGNATURE_BYTES);
     for field_ref in fields_array {
-        walk_field(doc, field_ref, &verifier, &mut out, file_size, &mut entered, None, 0)?;
+        walk_field(
+            doc,
+            field_ref,
+            &verifier,
+            &mut out,
+            file_size,
+            &mut entered,
+            &allowance,
+            None,
+            0,
+        )?;
     }
     Ok(out)
 }
@@ -92,6 +113,7 @@ fn walk_field(
     // entered is not entered again, and the depth is capped, so neither a
     // cycle nor a pathological chain exhausts the stack.
     entered: &mut std::collections::HashSet<crate::object::ObjectRef>,
+    allowance: &Allowance,
     // The field type in force at the parent (ISO 32000-1:2008 Table 220: /FT is
     // inheritable), for a kid that does not give its own.
     inherited_type: Option<&str>,
@@ -108,7 +130,7 @@ fn walk_field(
             return Ok(());
         }
     }
-    let field = resolve(doc, field_ref)?;
+    let field = doc.resolve_shared(field_ref)?;
     let Some(field_dict) = field.as_dict() else {
         return Ok(());
     };
@@ -123,11 +145,16 @@ fn walk_field(
 
     if is_sig {
         if let Some(v_obj) = field_dict.get("V") {
-            let sig_dict = resolve(doc, v_obj)?;
+            let sig_dict = doc.resolve_shared(v_obj)?;
             // A signature field's /V may be absent or null on a blank
             // (unsigned) signature field — skip silently in that case.
-            if matches!(sig_dict, Object::Null) {
+            if sig_dict.is_null() {
                 return Ok(());
+            }
+            if !allowance.take_object(&sig_dict) {
+                return Err(Error::InvalidPdf(format!(
+                    "the document's signatures take more than {MAX_SIGNATURE_BYTES} bytes"
+                )));
             }
             let mut info = verifier.extract_signature_info_with_file_size(&sig_dict, file_size)?;
             // The range runs from the first byte to the last; what it leaves
@@ -142,7 +169,7 @@ fn walk_field(
     // Recurse into /Kids regardless — a non-terminal field can contain
     // signature-field descendants.
     if let Some(kids_obj) = field_dict.get("Kids") {
-        let kids = resolve(doc, kids_obj)?;
+        let kids = doc.resolve_shared(kids_obj)?;
         if let Some(kids_arr) = kids.as_array() {
             for kid in kids_arr {
                 walk_field(
@@ -152,6 +179,7 @@ fn walk_field(
                     out,
                     file_size,
                     entered,
+                    allowance,
                     field_type.as_deref(),
                     depth + 1,
                 )?;
@@ -159,14 +187,6 @@ fn walk_field(
         }
     }
     Ok(())
-}
-
-fn resolve(doc: &PdfDocument, obj: &Object) -> Result<Object> {
-    if let Some(r) = obj.as_reference() {
-        doc.load_object(r)
-    } else {
-        Ok(obj.clone())
-    }
 }
 
 #[cfg(test)]

@@ -201,7 +201,9 @@ fn apply_devicen_override(
         return;
     };
     let mut v = smallvec::SmallVec::new();
-    for (i, n) in names_arr.iter().enumerate() {
+    // Made for each colour: no more of them than a space may have (Annex C).
+    let names = names_arr.iter().take(crate::limits::MAX_COLOUR_COMPONENTS);
+    for (i, n) in names.enumerate() {
         let Some(name) = n.as_name() else { continue };
         if name == "None" {
             continue;

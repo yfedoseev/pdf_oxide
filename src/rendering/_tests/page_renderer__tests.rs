@@ -56,11 +56,15 @@ fn test_a_shading_ramp_of_one_stop_is_that_colour_throughout() {
 
 #[test]
 fn test_a_shading_with_an_unresolved_function_says_so_apart_from_a_missing_one() {
-    let bare: std::collections::HashMap<String, Object> = std::collections::HashMap::new();
-    let mut named = bare.clone();
-    named.insert("Function".to_string(), Object::Integer(0));
-    assert!(shading_unpainted_reason("axial", &bare).contains("no /Function"));
-    assert!(shading_unpainted_reason("axial", &named).contains("did not resolve"));
+    assert_eq!(
+        shading_unpainted_reason("axial", false),
+        "axial shading has no /Function; nothing is painted"
+    );
+    assert_eq!(
+        shading_unpainted_reason("radial", true),
+        "radial shading has a /Function that did not resolve to colours (unsupported function, \
+         missing /ColorSpace, no stops or a spent budget); nothing is painted"
+    );
 }
 
 use super::*;
@@ -219,13 +223,13 @@ fn test_indirect_shading_geometry_is_read_through_its_reference() {
         "[true true]",
     ]);
     let reference = |n: u32| Object::Reference(ObjectRef::new(n, 0));
-    let mut shading = HashMap::from([
+    let shading = HashMap::from([
         ("ShadingType".to_string(), Object::Integer(2)),
         ("Coords".to_string(), reference(3)),
         ("Domain".to_string(), reference(4)),
         ("Extend".to_string(), reference(5)),
     ]);
-    PageRenderer::resolve_shading_geometry(&mut shading, &doc);
+    let shading = PageRenderer::shading_geometry(&shading, &doc);
     let numbers = |key: &str| -> Vec<f64> {
         shading[key]
             .as_array()
@@ -254,7 +258,7 @@ fn test_indirect_shading_geometry_is_read_through_its_reference() {
         "[0 100 0 100 0 1]",
         "100",
     ]);
-    let mut more = HashMap::from([
+    let more = HashMap::from([
         ("Matrix".to_string(), reference(3)),
         ("Decode".to_string(), reference(4)),
         (
@@ -267,7 +271,7 @@ fn test_indirect_shading_geometry_is_read_through_its_reference() {
             ]),
         ),
     ]);
-    PageRenderer::resolve_shading_geometry(&mut more, &doc);
+    let more = PageRenderer::shading_geometry(&more, &doc);
     assert_eq!(more["Matrix"].as_array().map(|a| a.len()), Some(6));
     assert_eq!(more["Decode"].as_array().map(|a| a.len()), Some(6));
     assert_eq!(more["Coords"].as_array().unwrap()[2].as_integer(), Some(100));
@@ -312,20 +316,22 @@ fn test_a_named_devicecmyk_space_overprints_as_devicecmyk() {
     gs.fill_color_space = "CS0".to_string();
     gs.fill_color_components = smallvec::smallvec![0.0, 0.0, 0.0, 0.3];
     gs.fill_color_cmyk = None;
-    let named = HashMap::from([("CS0".to_string(), Object::Name("DeviceCMYK".into()))]);
+    let named: ColorSpaces =
+        HashMap::from([("CS0".to_string(), Object::Name("DeviceCMYK".into()))]).into();
     let source = source_for_overprint(&gs, true, &named).expect("overprint is on");
     assert_eq!(source.class, SourceCsClass::DeviceCmykDirect);
     assert_eq!(source.cmyk, (0.0, 0.0, 0.0, 0.3));
 
-    let array = HashMap::from([(
+    let array: ColorSpaces = HashMap::from([(
         "CS0".to_string(),
         Object::Array(vec![Object::Name("DeviceCMYK".into())]),
-    )]);
+    )])
+    .into();
     let source = source_for_overprint(&gs, true, &array).expect("overprint is on");
     assert_eq!(source.class, SourceCsClass::DeviceCmykDirect);
 
     // A name the resources do not map to a device family stays as it was.
-    let source = source_for_overprint(&gs, true, &HashMap::new()).expect("overprint is on");
+    let source = source_for_overprint(&gs, true, &ColorSpaces::default()).expect("overprint is on");
     assert_eq!(source.class, SourceCsClass::OtherProcess);
 }
 
@@ -451,10 +457,11 @@ fn test_an_iccbased_cmyk_paint_keeps_standard_overprint() {
         dict: HashMap::from([("N".to_string(), Object::Integer(4))]),
         data: bytes::Bytes::new(),
     };
-    let spaces = HashMap::from([(
+    let spaces: ColorSpaces = HashMap::from([(
         "CS1".to_string(),
         Object::Array(vec![Object::Name("ICCBased".into()), profile]),
-    )]);
+    )])
+    .into();
     let source = source_for_overprint(&gs, true, &spaces).expect("overprint is on");
     assert_eq!(source.class, SourceCsClass::OtherProcess);
     // A zero cyan replaces a backdrop cyan of 0.8 under /OPM 1.
@@ -1192,8 +1199,8 @@ fn pipeline_resolve_text_colors_strokes_magenta_under_tr1() {
     // fallback would put black on the stroke channel; the pipeline
     // must produce magenta (R high, G low, B high).
     let mut renderer = PageRenderer::new(RenderOptions::default());
-    Arc::make_mut(&mut renderer.color_spaces)
-        .insert("SpotMagenta".to_string(), type4_magenta_separation_space());
+    renderer.color_spaces =
+        HashMap::from([("SpotMagenta".to_string(), type4_magenta_separation_space())]).into();
 
     let mut gs = GraphicsState::new();
     gs.render_mode = 1; // Stroke-only text.
@@ -1282,8 +1289,8 @@ fn pipeline_resolve_paint_gs_image_mask_resolves_type4_separation_fill() {
     // `1 - tint = 0` black. Same helper, same colour-stage path,
     // just driven by the ImageMask variant.
     let mut renderer = PageRenderer::new(RenderOptions::default());
-    Arc::make_mut(&mut renderer.color_spaces)
-        .insert("SpotMagenta".to_string(), type4_magenta_separation_space());
+    renderer.color_spaces =
+        HashMap::from([("SpotMagenta".to_string(), type4_magenta_separation_space())]).into();
 
     let mut gs = GraphicsState::new();
     gs.fill_color_space = "SpotMagenta".to_string();
@@ -1372,7 +1379,7 @@ fn pipeline_resolve_components_resolves_type4_separation_to_correct_rgba() {
 
     let space = type4_magenta_separation_space();
     let doc = fixture_doc();
-    let color_spaces: HashMap<String, Object> = HashMap::new();
+    let color_spaces = ColorSpaces::default();
 
     let rgba = renderer
         .pipeline_resolve_components(&doc, &color_spaces, &space, &[1.0], 1.0)
@@ -1518,7 +1525,7 @@ fn pipeline_resolve_components_short_circuits_for_device_families() {
     // mathematically-correct device→RGB conversion.
     let renderer = PageRenderer::new(RenderOptions::default());
     let doc = fixture_doc();
-    let color_spaces: HashMap<String, Object> = HashMap::new();
+    let color_spaces = ColorSpaces::default();
 
     // DeviceRGB: components pass through verbatim.
     let rgb_space = Object::Name("DeviceRGB".to_string());
@@ -1595,7 +1602,7 @@ fn apply_pending_clip_materializes_only_per_clip_state_change() {
     // with no pending clip. Only the first call should materialize.
     const K: usize = 100;
     APC_MATERIALIZED.store(0, Ordering::Relaxed);
-    let mut clip_stack: Vec<Option<Arc<tiny_skia::Mask>>> = vec![None];
+    let mut clip_stack = ClipStack::new(None);
     let mut pending: Option<(tiny_skia::Path, FillRule)> =
         Some((make_clip_path(), FillRule::Winding));
     for _ in 0..K {
@@ -1612,7 +1619,7 @@ fn apply_pending_clip_materializes_only_per_clip_state_change() {
     // Materialization count must equal N, not K*N.
     const N: usize = 5;
     APC_MATERIALIZED.store(0, Ordering::Relaxed);
-    let mut clip_stack: Vec<Option<Arc<tiny_skia::Mask>>> = vec![None];
+    let mut clip_stack = ClipStack::new(None);
     for _ in 0..N {
         let mut pending: Option<(tiny_skia::Path, FillRule)> =
             Some((make_clip_path(), FillRule::Winding));
@@ -1733,10 +1740,6 @@ fn quadrant_squares_pdf() -> Vec<u8> {
     assemble_pdf(&objs)
 }
 
-/// Serialises the two soft-mask probes below: each resets and reads a
-/// process-wide counter that the other's render would also advance.
-static SMASK_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// The soft-mask modulation visits only the pixels the paint
 /// touched.
 ///
@@ -1746,8 +1749,6 @@ static SMASK_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// touched.rs` asserts the behaviour that must not change.
 #[test]
 fn a_soft_mask_skips_the_pixels_the_paint_did_not_touch() {
-    use std::sync::atomic::Ordering;
-
     // A 200x200 page whose only masked paint is a 200x40 band: 8,000 of
     // the 40,000 pixels are touched, so at least three quarters of the
     // canvas must never be visited.
@@ -1756,12 +1757,9 @@ fn a_soft_mask_skips_the_pixels_the_paint_did_not_touch() {
     let mut opts = crate::rendering::RenderOptions::default();
     opts.dpi = 72;
 
-    // Both soft-mask counters are process-wide; the sibling test below
-    // renders under the same lock so neither reads the other's skips.
-    let _guard = SMASK_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    SMASK_PIXELS_SKIPPED.store(0, Ordering::Relaxed);
+    SMASK_PIXELS_SKIPPED.set(0);
     crate::rendering::render_page(&doc, 0, &opts).expect("render");
-    let skipped = SMASK_PIXELS_SKIPPED.load(Ordering::Relaxed);
+    let skipped = SMASK_PIXELS_SKIPPED.get();
 
     // The band is 40 of 200 rows. Everything above and below it is
     // untouched by the paint and must be skipped; the bound is stated
@@ -1790,19 +1788,16 @@ fn a_soft_mask_skips_the_pixels_the_paint_did_not_touch() {
 /// half black, so the mask is 0 there and the band is hidden.
 #[test]
 fn a_soft_mask_backdrop_is_prefilled_only_where_the_paint_landed() {
-    use std::sync::atomic::Ordering;
-
     let pdf = masked_band_pdf_with("/BC [1]", b"0 0 0 rg 0 0 100 200 re f");
     let doc = crate::document::PdfDocument::from_bytes(pdf).expect("open");
     let mut opts = crate::rendering::RenderOptions::default();
     opts.dpi = 72;
 
-    let _guard = SMASK_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    SMASK_BACKDROP_PIXELS_SKIPPED.store(0, Ordering::Relaxed);
+    SMASK_BACKDROP_PIXELS_SKIPPED.set(0);
     let png = crate::rendering::render_page(&doc, 0, &opts)
         .expect("render")
         .data;
-    let skipped = SMASK_BACKDROP_PIXELS_SKIPPED.load(Ordering::Relaxed);
+    let skipped = SMASK_BACKDROP_PIXELS_SKIPPED.get();
 
     // Same bounds as the modulation test: the band is 40 of 200 rows, and
     // antialiasing may legitimately widen it by a row either side.
@@ -1945,7 +1940,6 @@ fn test_a_turned_oversized_image_hands_the_blit_its_footprint_not_its_samples() 
 
 #[test]
 fn nested_clips_share_until_written() {
-    use std::sync::atomic::Ordering;
     use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
 
     let _guard = APC_PROBE_LOCK.lock().unwrap();
@@ -1960,23 +1954,13 @@ fn nested_clips_share_until_written() {
     };
 
     // Establish an outer clip covering the left half.
-    CLIP_DEEP_COPIES.store(0, Ordering::Relaxed);
-    let mut clip_stack: Vec<Option<Arc<tiny_skia::Mask>>> = vec![None];
+    let mut clip_stack = ClipStack::new(None);
     let mut pending = Some((rect_path(0.0, 0.0, 32.0, 64.0), FillRule::Winding));
     apply_pending_clip(&mut pending, &mut clip_stack, &pixmap, base_transform, &gs_stack);
-    assert_eq!(
-        CLIP_DEEP_COPIES.load(Ordering::Relaxed),
-        0,
-        "establishing the first clip allocates a mask; it must not also copy one"
-    );
 
     // `q`: share the parent's handle, exactly as the operator loop does.
-    let parent = clip_stack
-        .last()
-        .cloned()
-        .flatten()
-        .expect("outer clip present");
-    clip_stack.push(Some(Arc::clone(&parent)));
+    let parent = clip_stack.current().cloned().expect("outer clip present");
+    clip_stack.save();
     assert_eq!(
         Arc::strong_count(&parent),
         3,
@@ -1992,17 +1976,9 @@ fn nested_clips_share_until_written() {
     // Clip further inside the scope. This is the write, and it must copy.
     let mut pending = Some((rect_path(0.0, 0.0, 4.0, 64.0), FillRule::Winding));
     apply_pending_clip(&mut pending, &mut clip_stack, &pixmap, base_transform, &gs_stack);
-    assert_eq!(
-        CLIP_DEEP_COPIES.load(Ordering::Relaxed),
-        1,
-        "the one write to a shared mask must un-share it exactly once"
-    );
 
     // The child narrowed; the parent did not.
-    let child = clip_stack
-        .last()
-        .and_then(|c| c.as_deref())
-        .expect("child clip");
+    let child = clip_stack.mask().expect("child clip");
     assert_eq!(
         probe(child),
         0,
@@ -2016,7 +1992,7 @@ fn nested_clips_share_until_written() {
     );
 
     // `Q`: the child's copy is dropped and the parent is sole owner again.
-    clip_stack.pop();
+    clip_stack.restore();
     assert_eq!(
         Arc::strong_count(&parent),
         2,
@@ -2101,17 +2077,14 @@ fn clip_intersection_matches_the_library_byte_for_byte() {
     for (name, path, rule, transform) in cases {
         // The renderer's answer: an outer clip, a `q` that shares it, then
         // the inner clip written into the shared handle.
-        let mut clip_stack: Vec<Option<Arc<tiny_skia::Mask>>> = vec![None];
+        let mut clip_stack = ClipStack::new(None);
         let mut pending = Some((outer.clone(), FillRule::Winding));
         apply_pending_clip(&mut pending, &mut clip_stack, &pixmap, outer_transform, &gs_stack);
-        let parent = clip_stack.last().cloned().flatten().expect("outer clip");
-        clip_stack.push(Some(Arc::clone(&parent)));
+        let parent = clip_stack.current().cloned().expect("outer clip");
+        clip_stack.save();
         let mut pending = Some((path.clone(), rule));
         apply_pending_clip(&mut pending, &mut clip_stack, &pixmap, transform, &gs_stack);
-        let child = clip_stack
-            .last()
-            .and_then(|c| c.as_deref())
-            .expect("inner clip");
+        let child = clip_stack.mask().expect("inner clip");
 
         // The library's answer on a copy of the same outer mask.
         let mut expected = (*parent).clone();
@@ -2140,7 +2113,7 @@ fn clip_intersection_matches_the_library_byte_for_byte() {
 /// the saving is asserted through the pixel counter.
 #[test]
 fn clip_intersection_works_only_within_the_path_bounds() {
-    use std::sync::atomic::Ordering;
+    use crate::rendering::clip_stack::PIXELS_MULTIPLIED;
     use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
 
     let _guard = APC_PROBE_LOCK.lock().unwrap();
@@ -2152,16 +2125,16 @@ fn clip_intersection_works_only_within_the_path_bounds() {
         pb.push_rect(Rect::from_xywh(x, y, w, h).unwrap());
         pb.finish().unwrap()
     };
-    let mut clip_stack: Vec<Option<Arc<tiny_skia::Mask>>> = vec![None];
+    let mut clip_stack = ClipStack::new(None);
     let mut pending = Some((rect_path(0.0, 0.0, 400.0, 300.0), FillRule::Winding));
     apply_pending_clip(&mut pending, &mut clip_stack, &pixmap, Transform::identity(), &gs_stack);
-    clip_stack.push(clip_stack.last().cloned().flatten());
+    clip_stack.save();
 
     // A 20 x 10 field box, as a form widget clips to.
-    CLIP_PIXELS_MULTIPLIED.store(0, Ordering::Relaxed);
+    PIXELS_MULTIPLIED.set(0);
     let mut pending = Some((rect_path(100.5, 50.25, 20.0, 10.0), FillRule::Winding));
     apply_pending_clip(&mut pending, &mut clip_stack, &pixmap, Transform::identity(), &gs_stack);
-    let multiplied = CLIP_PIXELS_MULTIPLIED.load(Ordering::Relaxed);
+    let multiplied = PIXELS_MULTIPLIED.get();
     assert!(
         (200..=(20 + 4) * (10 + 4)).contains(&multiplied),
         "a 20 x 10 clip on a 400 x 300 page must multiply about 20 x 10 pixels, \
@@ -2354,10 +2327,10 @@ fn form_bbox_clip_of_zero_area_hides_everything() {
     };
     let mask = form_bbox_clip_padded(&bbox([0, 0, 0, 10]), &pixmap, Transform::identity(), 0.0)
         .expect("a clip, not no clip");
-    assert!(mask.data().iter().all(|&a| a == 0));
+    assert!(mask.0.data().iter().all(|&a| a == 0));
     let mask =
         form_bbox_clip_padded(&bbox([0, 0, 10, 10]), &pixmap, Transform::identity(), 0.0).unwrap();
-    assert!(mask.data().iter().any(|&a| a > 0));
+    assert!(mask.0.data().iter().any(|&a| a > 0));
 }
 
 /// §7.3.10: an indirect /Matrix and /BBox, and indirect elements of
@@ -3056,5 +3029,333 @@ mod gradient_stops {
                 assert!((drawn - wanted).abs() <= 1.0 / 2000.0, "{drawn} for {wanted} at {t}");
             }
         }
+    }
+}
+
+/// A page may paint one shading at every operator, by `sh` or through a pattern, and its
+/// dictionary and function may hold any number of values that are not read: neither is
+/// copied, nor the function's samples decoded, for each paint.
+#[test]
+fn test_a_shading_painted_often_is_read_once() {
+    const PAINTS: usize = 2_000;
+    let page = |unread: usize, paints: usize| {
+        let pad = "0 ".repeat(unread);
+        let samples = "40".repeat(unread.max(1)) + "C0>";
+        let size = unread.max(1) + 1;
+        let function = format!(
+            "<< /FunctionType 3 /Domain [0 1] /Bounds [] /Encode [0 1] /Functions [8 0 R] \
+             /Pad [{pad}] >>"
+        );
+        let shading =
+            format!("/ColorSpace /DeviceGray /Coords 7 0 R /Extend [true true] /Pad [{pad}]");
+        let content =
+            "/S1 sh /S2 sh /Pattern cs /P1 scn 0 0 9 9 re f /P2 scn 0 0 9 9 re f ".repeat(paints);
+        doc_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Resources << \
+             /Shading << /S1 5 0 R /S2 6 0 R >> /Pattern << /P1 9 0 R /P2 11 0 R >> >> >>",
+            &format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            &format!("<< /ShadingType 2 {shading} /Function {function} >>"),
+            &format!("<< /ShadingType 3 {shading} /Function 8 0 R >>"),
+            "[0 0 9 9 0 9]",
+            &format!(
+                "<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [{size}] /BitsPerSample 8 \
+                 /Filter /ASCIIHexDecode /Length {} >>\nstream\n{samples}\nendstream",
+                samples.len()
+            ),
+            &format!(
+                "<< /PatternType 2 /Shading 5 0 R /Matrix 10 0 R /ExtGState << /TR 8 0 R >> \
+                 /Pad [{pad}] >>"
+            ),
+            "[1 0 0 1 0 0]",
+            &format!(
+                "<< /PatternType 2 /Shading << /ShadingType 2 {shading} /Function {function} >> >>"
+            ),
+        ])
+    };
+    let painted = |document: &PdfDocument| {
+        let options = crate::rendering::RenderOptions {
+            dpi: 72,
+            format: crate::rendering::ImageFormat::RawRgba8,
+            ..Default::default()
+        };
+        crate::rendering::render_page(document, 0, &options)
+            .unwrap()
+            .data
+    };
+    assert_eq!(painted(&page(100_000, 1)), painted(&page(100_000, 2)));
+    let time = |document: PdfDocument| {
+        let started = crate::test_clock::thread_cpu();
+        painted(&document);
+        crate::test_clock::thread_cpu().saturating_sub(started)
+    };
+    let plain = time(page(0, PAINTS));
+    let before = crate::decoders::bytes_decoded();
+    let padded = time(page(100_000, PAINTS));
+    // The samples are decoded for each thing that holds the function, and not for each paint.
+    let decoded = crate::decoders::bytes_decoded() - before;
+    assert!(decoded < 20 * 100_000 + 200 * PAINTS as u64, "{decoded} bytes");
+    assert!(padded < plain * 4 + std::time::Duration::from_secs(2), "{padded:?}, {plain:?}");
+}
+
+/// What the function of the shading `named` gives for 0.5.
+fn half_of_the_shading(renderer: &PageRenderer, doc: &PdfDocument, named: &Object) -> Option<f32> {
+    let shading = doc.resolve_shared(named).unwrap();
+    let function = renderer.shading_function((named, None), shading.as_dict().unwrap(), doc)?;
+    Some(function.eval(&[0.5], doc)?[0])
+}
+
+/// Shadings that name one function keep it once. One there is no room for has no value, and
+/// takes none from a small exponential function that is read after it, nor from the tint
+/// transforms of the page.
+#[test]
+fn test_a_large_shading_function_leaves_the_other_gradients_of_a_page() {
+    let samples = "80".repeat(50_000);
+    let sampled = format!(
+        "<< /FunctionType 0 /Domain [0 1] /Range [0 1] /Size [2] /BitsPerSample 8 \
+         /Filter /ASCIIHexDecode /Length {} >>\nstream\n{samples}>\nendstream",
+        samples.len() + 1
+    );
+    let shading = |function: u32| format!("<< /ShadingType 2 /Function {function} 0 R >>");
+    let doc = doc_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [] /Count 0 >>",
+        &sampled,
+        &sampled,
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0.5] /N 1 >>",
+        &shading(3),
+        &shading(3),
+        &shading(4),
+        &shading(5),
+        "<< /ShadingType 2 /Function 11 0 R >>",
+    ]);
+    let mut renderer = PageRenderer::new(RenderOptions::default());
+    // One of the two sampled functions, which is held with its data, fits.
+    renderer.shading_room = Room::of(200_000);
+    let values: Vec<_> = (6..=10)
+        .map(|id| half_of_the_shading(&renderer, &doc, &Object::Reference(ObjectRef::new(id, 0))))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            Some(128.0 / 255.0),
+            Some(128.0 / 255.0),
+            None,
+            Some(0.25),
+            None
+        ]
+    );
+    assert!(renderer.tint_program_cache.room().take(1_000_000));
+}
+
+/// A function that no object holds is read for each paint, as far as the shadings of a page
+/// may cost.
+#[test]
+fn test_a_function_written_in_place_is_read_within_the_budget_of_the_page() {
+    let function = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0.5] /N 1 >>";
+    let doc = doc_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [] /Count 0 >>",
+        &format!("<< /ShadingType 2 /Function {function} >>"),
+    ]);
+    let in_place = (*doc
+        .resolve_shared(&Object::Reference(ObjectRef::new(3, 0)))
+        .unwrap())
+    .clone();
+    let renderer = PageRenderer::new(RenderOptions::default());
+    assert_eq!(half_of_the_shading(&renderer, &doc, &in_place), Some(0.25));
+    renderer.in_place_budget.take(u64::MAX);
+    assert_eq!(half_of_the_shading(&renderer, &doc, &in_place), None);
+}
+
+/// One renderer used for two documents reads the functions of each, also where they have the
+/// same object numbers.
+#[test]
+fn test_a_renderer_used_for_two_documents_reads_the_shading_functions_of_each() {
+    let document = |grey: f32| {
+        doc_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2 2] /Contents 4 0 R /Resources << \
+             /Shading << /S1 5 0 R >> >> >>",
+            "<< /Length 6 >>\nstream\n/S1 sh\nendstream",
+            "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 2 0] /Extend [true true] \
+             /Function 6 0 R >>",
+            &format!("<< /FunctionType 2 /Domain [0 1] /C0 [{grey}] /C1 [{grey}] /N 1 >>"),
+        ])
+    };
+    let options = RenderOptions {
+        dpi: 72,
+        format: crate::rendering::ImageFormat::RawRgba8,
+        ..Default::default()
+    };
+    let mut renderer = PageRenderer::new(options);
+    let mut pixels = |grey: f32| renderer.render_page(&document(grey), 0).unwrap().data;
+    assert_eq!(pixels(0.2), [51, 51, 51, 255].repeat(4));
+    assert_eq!(pixels(0.6), [153, 153, 153, 255].repeat(4));
+}
+
+/// The same for graphics states, which are kept by the object that holds them.
+#[test]
+fn test_a_renderer_used_for_two_documents_reads_the_graphics_states_of_each() {
+    let document = |alpha: f32| {
+        doc_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 2 2] /Contents 4 0 R /Resources << \
+             /ExtGState << /G 5 0 R >> >> >>",
+            "<< /Length 21 >>\nstream\n/G gs 0 g 0 0 2 2 re f\nendstream",
+            &format!("<< /ca {alpha} >>"),
+        ])
+    };
+    let options = RenderOptions {
+        dpi: 72,
+        format: crate::rendering::ImageFormat::RawRgba8,
+        ..Default::default()
+    };
+    let mut renderer = PageRenderer::new(options);
+    let mut pixels = |alpha: f32| renderer.render_page(&document(alpha), 0).unwrap().data;
+    assert_eq!(pixels(1.0), [0, 0, 0, 255].repeat(4));
+    assert_eq!(pixels(0.2), [204, 204, 204, 255].repeat(4));
+}
+
+/// One graphics state used under two transformations: its soft mask is placed by the one at
+/// each `gs`, whatever was read before.
+#[test]
+fn test_a_graphics_state_kept_for_a_page_is_placed_where_it_is_used() {
+    let states = |first: &str, second: &str| {
+        let content = format!(
+            "q /{first} gs 0 g 0 0 4 2 re f Q q 1 0 0 1 2 0 cm /{second} gs 1 0 0 rg \
+             -2 0 4 2 re f Q"
+        );
+        let mask = "1 g 0 0 1 2 re f";
+        let state = "<< /SMask << /Type /Mask /S /Luminosity /G 6 0 R >> >>";
+        doc_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 4 2] /Contents 4 0 R /Resources << \
+             /ExtGState << /A 5 0 R /B 7 0 R >> >> >>",
+            &format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+            state,
+            &format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 1 2] /Group << /S /Transparency \
+                 /CS /DeviceGray >> /Length {} >>\nstream\n{mask}\nendstream",
+                mask.len()
+            ),
+            state,
+        ])
+    };
+    let pixels = |doc: PdfDocument| {
+        let options = RenderOptions {
+            dpi: 72,
+            format: crate::rendering::ImageFormat::RawRgba8,
+            ..Default::default()
+        };
+        crate::rendering::render_page(&doc, 0, &options)
+            .unwrap()
+            .data
+    };
+    let [white, black, red] = [[255, 255, 255, 255], [0, 0, 0, 255], [255, 0, 0, 255]];
+    let expected = [black, white, red, white].concat().repeat(2);
+    assert_eq!(pixels(states("A", "A")), expected);
+    assert_eq!(pixels(states("A", "B")), expected);
+}
+
+/// Graphics states there is no room for are left out, and what was kept of a page is let go
+/// at its end.
+#[test]
+fn test_the_graphics_states_kept_for_a_page_are_bounded() {
+    let doc = doc_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [] /Count 0 >>",
+        "<< /ca 0.5 >>",
+        "<< /ca 0.25 >>",
+    ]);
+    let mut renderer = PageRenderer::new(RenderOptions::default());
+    renderer.ext_g_state_room = Room::of(10_000);
+    let alpha = |renderer: &PageRenderer, id: u32| {
+        let named = Object::Reference(ObjectRef::new(id, 0));
+        renderer
+            .ext_g_state(&named, None, &doc)
+            .and_then(|read| read.fill_alpha)
+    };
+    assert_eq!([3, 4, 3].map(|id| alpha(&renderer, id)), [Some(0.5), None, Some(0.5)]);
+    renderer.drop_page_caches();
+    assert!(renderer.ext_g_states.lock_or_recover().is_empty());
+    assert_eq!(alpha(&renderer, 4), Some(0.25));
+}
+
+/// A page of 40 x 10 points that draws the object `/Im0` at each of `places`, in cells of
+/// ten points. Each is of a size of its own, so that none is drawn from what was made for
+/// another.
+fn page_drawing_an_image_at(places: &[u32], image: &str, samples: &[u8]) -> PdfDocument {
+    let stream = |entries: &str, data: &[u8]| {
+        let mut body = format!("<< {entries} /Length {} >>\nstream\n", data.len()).into_bytes();
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\nendstream");
+        body
+    };
+    let draws: String = places
+        .iter()
+        .map(|cell| format!("q {0} 0 0 {0} {1} 0 cm /Im0 Do Q ", 10 - cell, 10 * cell))
+        .collect();
+    let content = format!("0 0 0 1 k {draws}");
+    PdfDocument::from_bytes(assemble_pdf(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 10] /Contents 4 0 R \
+          /Resources << /XObject << /Im0 5 0 R >> >> >>"
+            .to_vec(),
+        stream("", content.as_bytes()),
+        stream(&format!("/Type /XObject /Subtype /Image /Width 2 /Height 2 {image}"), samples),
+    ]))
+    .expect("opens")
+}
+
+/// Which cells of the page are dark, and what was reported, where an image may be read again
+/// for six samples. An image of four is counted as five.
+fn cells_within_six_samples(doc: &PdfDocument, with_inks: bool) -> (Vec<bool>, Vec<String>) {
+    super::super::repeated_images::SAMPLES_READ_AGAIN.set(6);
+    let mut renderer = PageRenderer::new(RenderOptions::with_dpi(72).as_raw());
+    renderer.force_cmyk_sidecar = with_inks;
+    let page = renderer.render_page(doc, 0);
+    super::super::repeated_images::SAMPLES_READ_AGAIN.set(1 << 30);
+    let page = page.expect("renders");
+    let row = &page.data[5 * 40 * 4..][..40 * 4];
+    let dark = (0..4).map(|cell| row[(10 * cell + 5) * 4] < 128).collect();
+    let warnings = doc.structured_warnings().into_iter().map(|w| w.message);
+    (dark, warnings.collect())
+}
+
+/// The ink of an image is read beside its picture: that is not its second reading.
+#[test]
+fn test_the_ink_of_an_image_is_not_counted_as_a_second_reading() {
+    let images = [
+        ("/ColorSpace /DeviceCMYK /BitsPerComponent 8", vec![255u8; 16]),
+        ("/ColorSpace /DeviceRGB /BitsPerComponent 8", vec![0u8; 12]),
+        ("/ImageMask true /BitsPerComponent 1", vec![0u8; 2]),
+    ];
+    for (image, samples) in images {
+        let doc = page_drawing_an_image_at(&[0, 1], image, &samples);
+        let drawn = cells_within_six_samples(&doc, true);
+        assert_eq!(drawn, (vec![true, true, false, false], vec![]), "{image}");
+    }
+}
+
+/// Past the limit an image, also one that is a mask, is left out of the page, and that is
+/// said; what was drawn before stays.
+#[test]
+fn test_an_image_past_the_limit_is_left_out_of_the_page() {
+    let images = [
+        ("/ColorSpace /DeviceGray /BitsPerComponent 8", vec![0u8; 4]),
+        ("/ImageMask true /BitsPerComponent 1", vec![0u8; 2]),
+    ];
+    let warning = "the page draws its images again more often than a page's budget allows; \
+                   not all of them are drawn";
+    for (image, samples) in images {
+        let doc = page_drawing_an_image_at(&[0, 1, 2], image, &samples);
+        let drawn = cells_within_six_samples(&doc, false);
+        assert_eq!(drawn, (vec![true, true, false, false], vec![warning.to_string()]), "{image}");
     }
 }

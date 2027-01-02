@@ -82,6 +82,10 @@ impl XRefEntry {
         }
     }
 
+    /// The index of an object whose place in its stream is not known: of several with its
+    /// number, the last that can be read is it.
+    pub(crate) const NO_INDEX: u16 = u16::MAX;
+
     /// Create a new free entry.
     pub fn free(next_free: u64, generation: u16) -> Self {
         Self {
@@ -262,6 +266,16 @@ impl CrossRefTable {
         self.freed_by_update.contains(&obj_num)
     }
 
+    /// The objects that a later section of the file freed and that are free still, each with
+    /// the generation its number takes next (§7.5.4).
+    pub(crate) fn freed_objects(&self) -> impl Iterator<Item = (u32, u16)> + '_ {
+        let freed = self.freed_by_update.iter();
+        freed.filter_map(|id| {
+            let entry = self.entries.get(id)?;
+            (!entry.in_use).then_some((*id, entry.generation))
+        })
+    }
+
     /// Get the number of entries in the table.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -332,26 +346,20 @@ pub fn find_xref_offset<R: Read + Seek>(reader: &mut R) -> Result<u64> {
         reader.take(read_size).read_to_end(&mut buf)?;
         crate::work::add(crate::work::Work::XrefBufferBytes, buf.capacity());
 
-        // The keyword is found in the bytes: it is ASCII, which a lossy
-        // reading keeps as it is, so the last one in the bytes is the last
-        // one in the text. Only what follows it is read as text, as before.
+        // The offset is the number that follows the last keyword (§7.5.5), with
+        // the white space and comments any tokens may have between them (§7.2.3);
+        // the NULs a padded file leaves behind it are white space too.
         if let Some(pos) = memchr::memmem::rfind(&buf, b"startxref") {
-            let after_keyword = String::from_utf8_lossy(&buf[pos + 9..]); // 9 = len("startxref")
-            if let std::borrow::Cow::Owned(text) = &after_keyword {
-                crate::work::add(crate::work::Work::XrefBufferBytes, text.capacity());
-            }
-
-            // Split lines manually to handle CR, LF, and CRLF line endings.
-            // Standard .lines() only handles LF and CRLF, not standalone CR.
-            for (start, end) in line_ranges(&after_keyword) {
-                let line = &after_keyword[start..end];
-                // Trim NUL padding as well as whitespace: a padded file leaves the
-                // offset line looking like "189089\0\0\0..." and `str::trim` alone
-                // does not strip NULs, so the all-digits check below would fail.
-                let trimmed = line.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-                if !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_digit()) {
-                    return trimmed.parse::<u64>().map_err(|_| Error::InvalidXref);
-                }
+            let digits = match crate::lexer::skip_ws(&buf[pos + 9..]) {
+                Ok((rest, _)) => rest,
+                Err(_) => return Err(Error::InvalidXref),
+            };
+            let length = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+            if length > 0 {
+                return std::str::from_utf8(&digits[..length])
+                    .ok()
+                    .and_then(|digits| digits.parse().ok())
+                    .ok_or(Error::InvalidXref);
             }
             // Keyword found but no offset after it - a wider window will not help.
             return Err(Error::InvalidXref);
@@ -375,36 +383,58 @@ pub fn find_xref_offset<R: Read + Seek>(reader: &mut R) -> Result<u64> {
 ///
 /// Returns `Error::InvalidXref` if parsing fails for both formats.
 pub fn parse_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<CrossRefTable> {
-    parse_xref_iterative(reader, offset)
+    parse_xref_iterative(reader, offset, 0)
 }
 
-/// Extract /Length value from raw bytes of an xref stream object header.
+/// [`parse_xref`] for a file whose header stands at byte `header_offset`, and how many
+/// bytes are to be added to the offsets that lead from section to section.
 ///
-/// Searches for `/Length` followed by an integer in the raw dictionary bytes.
-/// Returns `None` if not found or not parseable. This avoids full object parsing
-/// just to determine how much data to read.
-fn find_stream_length(data: &[u8]) -> Option<usize> {
-    // Search for "/Length" (case-sensitive, per PDF spec)
-    let keyword = b"/Length";
-    let pos = data.windows(keyword.len()).position(|w| w == keyword)?;
-    let after = &data[pos + keyword.len()..];
-
-    // Skip whitespace
-    let start = after.iter().position(|&b| !b.is_ascii_whitespace())?;
-    let after = &after[start..];
-
-    // If the next token is a digit, parse the integer
-    if after.first()?.is_ascii_digit() {
-        let end = after
-            .iter()
-            .position(|b| !b.is_ascii_digit())
-            .unwrap_or(after.len());
-        let num_str = std::str::from_utf8(&after[..end]).ok()?;
-        num_str.parse::<usize>().ok()
-    } else {
-        // /Length is an indirect reference — we can't resolve it without full parsing
-        None
+/// Byte offsets are counted from the header (§7.5.5, §7.5.8.4), but a file that was given
+/// bytes in front of it and written again may count them from its own start. The section
+/// `startxref` leads to tells which.
+pub(crate) fn parse_xref_after_header<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    header_offset: u64,
+) -> Result<(CrossRefTable, u64)> {
+    let from_header = offset.checked_add(header_offset);
+    if let Some(shifted) = from_header.filter(|_| header_offset > 0) {
+        if is_section_at(reader, shifted)? {
+            match parse_xref_iterative(reader, offset, header_offset) {
+                Ok(xref) => return Ok((xref, header_offset)),
+                Err(e) => log::debug!("no sections at offsets from the header: {e}"),
+            }
+        }
     }
+    Ok((parse_xref_iterative(reader, offset, 0)?, 0))
+}
+
+/// Whether a cross-reference table or an object starts at `at`, white space aside.
+fn is_section_at<R: Read + Seek>(reader: &mut R, at: u64) -> Result<bool> {
+    const BYTES_OF_A_START: u64 = 64;
+    reader.seek(SeekFrom::Start(at))?;
+    let mut start = Vec::new();
+    reader.take(BYTES_OF_A_START).read_to_end(&mut start)?;
+    let start = start.trim_ascii_start();
+    let mut words = start
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    let is_number =
+        |word: Option<&[u8]>| word.is_some_and(|word| word.iter().all(u8::is_ascii_digit));
+    Ok(start.starts_with(b"xref")
+        || (is_number(words.next())
+            && is_number(words.next())
+            && words.next().is_some_and(|word| word.starts_with(b"obj"))))
+}
+
+/// The direct `/Length` of the stream whose object starts `data` (Table 5).
+///
+/// `None` when the dictionary states none, is cut off, or names an object that
+/// holds it: that object is found through the table this stream is read for.
+fn find_stream_length(data: &[u8]) -> Option<usize> {
+    let dictionary = memchr::memmem::find(data, b"<<")? + 2;
+    let (_, dictionary) = crate::parser::parse_dictionary(&data[dictionary..], 0).ok()?;
+    usize::try_from(dictionary.as_dict()?.get("Length")?.as_integer()?).ok()
 }
 
 /// Try to find the actual xref start near the given offset.
@@ -490,6 +520,7 @@ fn find_actual_xref_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Resul
 }
 
 /// Parse xref table iteratively, following /Prev pointers for incremental updates.
+/// `base` is added to every offset the sections name one another at.
 ///
 /// Uses a `HashSet` of visited offsets to detect circular /Prev chains instead of
 /// an arbitrary depth limit. This supports PDFs with hundreds of incremental saves
@@ -497,8 +528,13 @@ fn find_actual_xref_offset<R: Read + Seek>(reader: &mut R, offset: u64) -> Resul
 fn parse_xref_iterative<R: Read + Seek>(
     reader: &mut R,
     start_offset: u64,
+    base: u64,
 ) -> Result<CrossRefTable> {
+    // Where in the file a section is that one names at `offset`.
+    let in_file = |offset: u64| offset.checked_add(base).ok_or(Error::InvalidXref);
     let mut visited = HashSet::new();
+    let length = reader.seek(SeekFrom::End(0))?;
+    let sections = SectionBytes::of(length);
     let mut offset = start_offset;
     let mut result_xref: Option<CrossRefTable> = None;
 
@@ -513,7 +549,7 @@ fn parse_xref_iterative<R: Read + Seek>(
         }
 
         // Determine the actual xref offset, tolerating misalignment from PDF producers.
-        let actual_offset = find_actual_xref_offset(reader, offset)?;
+        let actual_offset = find_actual_xref_offset(reader, in_file(offset)?)?;
 
         reader.seek(SeekFrom::Start(actual_offset))?;
 
@@ -536,14 +572,14 @@ fn parse_xref_iterative<R: Read + Seek>(
         // Parse the current xref (either traditional or stream)
         let mut xref = if trimmed.starts_with("xref") {
             log::debug!("Detected traditional xref at offset {}", actual_offset);
-            parse_traditional_xref(reader, actual_offset)?
+            parse_table_within(reader, actual_offset, &sections)?
         } else if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            match parse_xref_stream(reader, actual_offset) {
+            match parse_stream_within(reader, actual_offset, &sections) {
                 Ok(xref) => xref,
                 Err(e) => {
                     log::debug!("Failed to parse as xref stream: {}", e);
                     reader.seek(SeekFrom::Start(actual_offset))?;
-                    match parse_traditional_xref(reader, actual_offset) {
+                    match parse_table_within(reader, actual_offset, &sections) {
                         Ok(xref) => xref,
                         Err(trad_err) => {
                             log::debug!("Failed to parse as traditional xref: {}", trad_err);
@@ -591,13 +627,15 @@ fn parse_xref_iterative<R: Read + Seek>(
         // fatal.
         if let Some(stm_off) = xrefstm_offset {
             if visited.insert(stm_off) {
-                match find_actual_xref_offset(reader, stm_off)
-                    .and_then(|actual| parse_xref_stream(reader, actual))
+                match in_file(stm_off)
+                    .and_then(|stm_off| find_actual_xref_offset(reader, stm_off))
+                    .and_then(|actual| parse_stream_within(reader, actual, &sections))
                 {
                     Ok(stm_xref) => {
                         log::debug!("Merged /XRefStm supplement at offset {}", stm_off);
                         xref.merge_supplement_from(stm_xref);
                     },
+                    Err(e) if sections.are_spent() => return Err(e),
                     Err(e) => {
                         log::debug!("Skipping unparseable /XRefStm at offset {}: {}", stm_off, e)
                     },
@@ -628,6 +666,51 @@ fn parse_xref_iterative<R: Read + Seek>(
     result_xref.ok_or(Error::InvalidXref)
 }
 
+/// What the cross-reference sections of a file may come to, each of which a `/Prev` or
+/// `/XRefStm` leads to (§7.5.8).
+///
+/// No two of them share bytes of the file. A chain of links into one large section
+/// would read it once for each of them, and the links are short.
+struct SectionBytes {
+    read: crate::limits::Allowance,
+    decoded: crate::limits::Allowance,
+}
+
+impl SectionBytes {
+    fn of(length: u64) -> Self {
+        const LEAST_READ: usize = 1 << 20;
+        const LEAST_DECODED: usize = 256 << 20;
+        let length = usize::try_from(length).unwrap_or(usize::MAX);
+        // A stream that could not be read as one is read as a table as well.
+        let read = length.saturating_mul(4).saturating_add(LEAST_READ);
+        let decoded = length.saturating_mul(16).saturating_add(LEAST_DECODED);
+        Self {
+            read: crate::limits::Allowance::of(read),
+            decoded: crate::limits::Allowance::of(decoded),
+        }
+    }
+
+    fn are_spent(&self) -> bool {
+        self.read.is_spent() || self.decoded.is_spent()
+    }
+
+    fn take_read(&self, bytes: usize) -> Result<()> {
+        Self::take(&self.read, bytes)
+    }
+
+    fn take_decoded(&self, bytes: usize) -> Result<()> {
+        Self::take(&self.decoded, bytes)
+    }
+
+    /// An error has the table rebuilt from the objects of the file.
+    fn take(allowance: &crate::limits::Allowance, bytes: usize) -> Result<()> {
+        if allowance.take(bytes) {
+            return Ok(());
+        }
+        Err(Error::InvalidPdf("the cross-reference sections overlap".to_string()))
+    }
+}
+
 /// Parse a traditional cross-reference table (PDF 1.0-1.4).
 ///
 /// The xref table format is:
@@ -641,7 +724,11 @@ fn parse_xref_iterative<R: Read + Seek>(
 /// trailer
 /// << /Size 6 /Root 1 0 R >>
 /// ```
-fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<CrossRefTable> {
+fn parse_table_within<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    sections: &SectionBytes,
+) -> Result<CrossRefTable> {
     log::debug!("parse_traditional_xref: Starting at offset {}", offset);
     reader.seek(SeekFrom::Start(offset))?;
 
@@ -653,6 +740,7 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
         Error::InvalidXref
     })?;
 
+    sections.take_read(lines.text.len())?;
     log::debug!("parse_traditional_xref: Read {} lines", lines.len());
 
     let mut xref = CrossRefTable::new();
@@ -662,7 +750,12 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
     // Some PDFs have garbage bytes or comments before the xref keyword
     let mut skipped_lines = 0;
     const MAX_SKIP_LINES: usize = 10;
-    while line_idx < lines.len() {
+    loop {
+        // An offset that is off by a few bytes leads past the keyword of a short section: a
+        // table read from there would be empty, and all older sections lost.
+        if line_idx >= lines.len() {
+            return Err(Error::InvalidXref);
+        }
         let trimmed = lines[line_idx].trim();
         if trimmed.is_empty() {
             line_idx += 1;
@@ -985,7 +1078,7 @@ pub(crate) const MAX_OBJECT_NUMBER: u32 = 8_388_607;
 /// The offset of an object in use whose entry gives none that can be read: the
 /// largest a table's ten digits hold (§7.5.4), past the end of any file, so the
 /// object is looked for by its own `N G obj` header.
-const OFFSET_UNKNOWN: u64 = 9_999_999_999;
+pub(crate) const OFFSET_UNKNOWN: u64 = 9_999_999_999;
 
 /// Refuse a cross-reference range `start .. start + count` reaching past
 /// [`MAX_OBJECT_NUMBER`].
@@ -1067,7 +1160,28 @@ fn check_png_row_tags(
 /// - Field 1: Entry type (0=free, 1=uncompressed, 2=compressed)
 /// - Field 2: Offset (type 1) or stream object number (type 2)
 /// - Field 3: Generation (type 1) or index within stream (type 2)
-fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<CrossRefTable> {
+fn parse_stream_within<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    sections: &SectionBytes,
+) -> Result<CrossRefTable> {
+    let table = read_stream_within(reader, offset, sections);
+    if table.is_err() {
+        // Where there is no such stream, looking for it is not free either.
+        sections.take_read(INITIAL_READ)?;
+    }
+    table
+}
+
+/// What is read at first of a cross-reference stream. It is not counted for one that can
+/// be read, so it is short.
+const INITIAL_READ: usize = 16 * 1024;
+
+fn read_stream_within<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    sections: &SectionBytes,
+) -> Result<CrossRefTable> {
     use crate::lexer::token;
 
     reader.seek(SeekFrom::Start(offset))?;
@@ -1076,8 +1190,8 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
     // We avoid read_to_end because for linearized PDFs the first xref may be
     // near the start of the file, and reading to end would load the entire file.
     //
-    // Strategy: read an initial 256KB chunk, then check /Length to see if we
-    // need more. Most xref streams are <64KB.
+    // Strategy: read an initial chunk, then check /Length to see if we need
+    // more.
     let file_len = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(offset))?;
 
@@ -1088,7 +1202,7 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
         ))
     })?;
     let remaining = usize::try_from(remaining).unwrap_or(usize::MAX);
-    let initial_read = remaining.min(256 * 1024);
+    let initial_read = remaining.min(INITIAL_READ);
     let mut content = vec![0u8; initial_read];
     let bytes_read = reader.read(&mut content)?;
     content.truncate(bytes_read);
@@ -1105,12 +1219,13 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
     } else if content.windows(6).any(|w| w == b"endobj") {
         None
     } else {
-        // No /Length and no endobj in 256KB — read more (capped at 16MB)
+        // No /Length and no endobj in the chunk — read more (capped at 16MB)
         Some(remaining.min(16 * 1024 * 1024))
     };
 
     if let Some(needed) = needs_more {
         let total = needed.min(remaining);
+        sections.take_read(total)?;
         reader.seek(SeekFrom::Start(offset))?;
         content = vec![0u8; total];
         let mut total_read = 0;
@@ -1165,7 +1280,8 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
     })?;
 
     // Extract the Object from the IResult tuple (remaining_input, parsed_object)
-    let (_remaining, obj) = parse_result;
+    let (after, obj) = parse_result;
+    sections.take_read(input.len() - after.len())?;
 
     // Extract the stream dict and data
     let (stream_dict, stream_data) = match obj {
@@ -1285,13 +1401,17 @@ fn parse_xref_stream<R: Read + Seek>(reader: &mut R, offset: u64) -> Result<Cros
     // is anything else was cut at the wrong width, and the entries read from
     // it would be wrong offsets. Such a stream is refused, so the table is
     // rebuilt from the file's objects, as for any unreadable section.
-    check_png_row_tags(&stream_data, &chain, entry_size)?;
-
-    let decoded_data = if filters.is_empty() {
-        stream_data.to_vec()
-    } else {
-        crate::decoders::decode_stream_chain(&stream_data, &chain)?
-    };
+    let decoded_before = crate::decoders::bytes_decoded();
+    let decoded_data = check_png_row_tags(&stream_data, &chain, entry_size).and_then(|()| {
+        if filters.is_empty() {
+            Ok(stream_data.to_vec())
+        } else {
+            crate::decoders::decode_stream_chain(&stream_data, &chain)
+        }
+    });
+    let decoded = crate::decoders::bytes_decoded().saturating_sub(decoded_before);
+    sections.take_decoded(usize::try_from(decoded).unwrap_or(usize::MAX))?;
+    let decoded_data = decoded_data?;
 
     // Parse the binary xref data
     let mut xref = CrossRefTable::new();

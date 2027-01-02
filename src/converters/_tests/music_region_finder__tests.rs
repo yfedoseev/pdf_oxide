@@ -20,3 +20,22 @@ fn music_font_needles_reject_general_fonts() {
     assert!(!is_music_font_name("Arial"));
     assert!(!is_music_font_name(""));
 }
+
+/// The search among regions answers as a look at each of them does, edges and points
+/// that are no number included.
+#[test]
+fn test_a_point_is_found_in_the_region_that_holds_it() {
+    let regions: Vec<Rect> = (0..50)
+        .map(|n| Rect::new((n % 3) as f32 * 10.0, n as f32 * 20.0, 30.0, 10.0))
+        .collect();
+    for x in [-1.0, 0.0, 15.0, 30.0, 45.0, 51.0, f32::NAN] {
+        for y in (-5..1005)
+            .map(|y| y as f32)
+            .chain([f32::NAN, f32::INFINITY])
+        {
+            let point = crate::geometry::Point::new(x, y);
+            let any = regions.iter().any(|region| region.contains_point(&point));
+            assert_eq!(in_music_region(&regions, &point), any, "{x} {y}");
+        }
+    }
+}

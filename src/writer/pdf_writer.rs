@@ -1403,6 +1403,9 @@ pub struct PdfWriter {
     object_streams: bool,
 }
 
+/// How many fonts are named in the resources of each page itself.
+const MAX_FONTS_IN_PAGE: usize = 32;
+
 impl PdfWriter {
     /// Create a new PDF writer with default config.
     pub fn new() -> Self {
@@ -1960,6 +1963,16 @@ impl PdfWriter {
             }
             font_remappers.insert(resource_name.clone(), remapper);
         }
+        // Every page names all the fonts: many of them are written once, as an object
+        // that the pages share.
+        let font_resources = if font_resources.len() > MAX_FONTS_IN_PAGE {
+            let id = self.alloc_obj_id();
+            embedded_object_ids.push(id);
+            self.objects.insert(id, Object::Dictionary(font_resources));
+            ObjectSerializer::reference(id, 0)
+        } else {
+            Object::Dictionary(font_resources)
+        };
 
         // ISO 32000-1 §9.9, Table 126: a FontFile3 stream labelled /OpenType
         // is PDF 1.6 or later. Raise the header rather than ship a file
@@ -2460,8 +2473,7 @@ impl PdfWriter {
 
             // Build Resources dict — Font always, XObject when this
             // page produced any image content during paint.
-            let mut resource_entries: Vec<(&str, Object)> =
-                vec![("Font", Object::Dictionary(font_resources.clone()))];
+            let mut resource_entries: Vec<(&str, Object)> = vec![("Font", font_resources.clone())];
             let pending = &pending_per_page[i];
             let image_ids = &image_ids_per_page[i];
             if !pending.is_empty() {

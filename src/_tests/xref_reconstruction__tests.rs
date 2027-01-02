@@ -134,3 +134,54 @@ fn test_reconstruct_no_objects() {
 
     assert!(result.is_err());
 }
+
+/// What a damaged file has in its object streams is named, each object by its stream, and
+/// not kept: only what the file lacks is made up and returned as an object.
+#[test]
+fn test_objects_packed_in_streams_are_read_from_them() {
+    let pack = |id: u32, objects: &[(u32, &str)]| {
+        let (mut pairs, mut bodies) = (String::new(), String::new());
+        for (number, body) in objects {
+            pairs += &format!("{number} {} ", bodies.len());
+            bodies += &format!("{body} ");
+        }
+        format!(
+            "{id} 0 obj\n<< /Type /ObjStm /N {} /First {} /Length {} >>\nstream\n{pairs}{bodies}\n\
+             endstream\nendobj\n",
+            objects.len(),
+            pairs.len(),
+            pairs.len() + bodies.len()
+        )
+    };
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] >>";
+    let pages = "<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+    // The second stream says that it holds the first.
+    let file = |catalog: &[(u32, &str)]| {
+        let first = pack(10, &[&[(2, pages), (3, page)], catalog].concat());
+        format!("%PDF-1.7\n{first}{}", pack(11, &[(4, "[0 0 0 0]"), (10, "null")]))
+    };
+    let read = |file: String| {
+        let (xref, trailer, synthetic) =
+            reconstruct_xref(&mut std::io::Cursor::new(file.into_bytes())).expect("rebuilt");
+        let packed: Vec<(u32, u64)> = (0..20)
+            .filter_map(|id| Some((id, xref.get(id)?)))
+            .filter(|(_, entry)| entry.entry_type == crate::xref::XRefEntryType::Compressed)
+            .map(|(id, entry)| (id, entry.offset))
+            .collect();
+        let root = trailer
+            .as_dict()
+            .and_then(|t| t.get("Root")?.as_reference());
+        let made_up: Vec<u32> = synthetic.iter().map(|(at, _)| at.id).collect();
+        (packed, root.map(|root| root.id), made_up)
+    };
+    assert_eq!(
+        read(file(&[(1, "<< /Type /Catalog /Pages 2 0 R >>")])),
+        (vec![(1, 10), (2, 10), (3, 10), (4, 11)], Some(1), vec![])
+    );
+    assert_eq!(read(file(&[])), (vec![(2, 10), (3, 10), (4, 11)], Some(12), vec![12]));
+    // An object written after the streams is newer than the one packed in them.
+    let updated = file(&[]) + "4 0 obj\n[1 1 1 1]\nendobj\n";
+    assert_eq!(read(updated), (vec![(2, 10), (3, 10)], Some(12), vec![12]));
+    let earlier = file(&[]).replacen("\n", "\n4 0 obj\n[1 1 1 1]\nendobj\n", 1);
+    assert_eq!(read(earlier), (vec![(2, 10), (3, 10), (4, 11)], Some(12), vec![12]));
+}

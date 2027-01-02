@@ -126,7 +126,7 @@ impl PptxConverter {
                         },
                         b"ph" => {
                             // Placeholder type - check if title
-                            for attr in e.attributes().flatten() {
+                            for attr in e.attributes().with_checks(false).flatten() {
                                 if attr.key.local_name().as_ref() == b"type" {
                                     let val = String::from_utf8_lossy(&attr.value);
                                     if val == "title" || val == "ctrTitle" {

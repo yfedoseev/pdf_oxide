@@ -75,3 +75,24 @@ fn empty_doc_still_produces_one_page() {
     let doc = paginate(&tree, &layout, PageConfig::a4()).unwrap();
     assert_eq!(doc.pages.len(), 1);
 }
+
+/// Boxes that are each as tall as many pages are painted on all of them: how often is
+/// bounded, and the few boxes around a long document are far from it.
+#[test]
+fn test_boxes_that_reach_over_many_pages_are_bounded_together() {
+    let pages_of = |boxes: usize| {
+        let html: &'static str = Box::leak("<div></div>".repeat(boxes).into_boxed_str());
+        let css = "div { height: 1900000px; margin-bottom: -1899999px }";
+        let (tree, layout) = build(html, css);
+        paginate(&tree, &layout, PageConfig::a4())
+            .map(|doc| doc.pages.len() > 1900)
+            .map_err(|e| e.to_string())
+    };
+    assert_eq!(pages_of(100), Ok(true));
+    let refused = "HTML layout: the boxes that reach over several pages would be painted more \
+                   than 1000000 times";
+    assert_eq!(
+        pages_of(1000),
+        Err(crate::Error::InvalidOperation(refused.to_string()).to_string())
+    );
+}

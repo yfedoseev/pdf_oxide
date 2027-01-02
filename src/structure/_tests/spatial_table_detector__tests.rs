@@ -1941,6 +1941,7 @@ fn create_test_span(text: &str, x: f32, y: f32, width: f32, height: f32) -> Text
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -7301,6 +7302,7 @@ fn ts(text: &str, x: f32, y: f32, width: f32, fs: f32) -> TextSpan {
         provenance: None,
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.0,
         artifact_type: None,
         text: text.to_string(),
@@ -8924,4 +8926,71 @@ fn test_column_rules_past_the_last_row_rule_close_a_row() {
         create_test_span("prose", 400.0, 60.0, 24.0, 10.0),
     ];
     assert_eq!(open_end_edge(&xs, &ys, &[], &v, &beside, true), Some(40.0));
+}
+
+/// Boxes ruled one inside the other each hold the text of the innermost. All are read
+/// where it is short; where it is long, no more than the page's texts allow, and how many
+/// were not is said.
+#[test]
+fn test_boxes_in_one_another_copy_their_text_a_bounded_number_of_times() {
+    const BOXES: usize = 30;
+    // What is said of the boxes around four lines of `texts` texts each.
+    let said_of = |texts: usize| {
+        let right = 200.0 + texts as f32 * 5.0;
+        let mut lines = Vec::new();
+        for k in 0..BOXES {
+            let out = k as f32 * 4.0;
+            let (l, b, r, t) = (196.0 - out, 196.0 - out, right + 12.0 + 2.0 * out, 252.0 + out);
+            lines.extend([b, t].map(|y| make_line_path(l, y, r, y)));
+            lines.extend([l, r - 4.0, r].map(|x| make_line_path(x, b, x, t)));
+        }
+        let spans: Vec<TextSpan> = (0..4 * texts)
+            .map(|n| {
+                let (row, column) = (n / texts, n % texts);
+                let (x, y) = (200.0 + column as f32 * 5.0, 203.0 + row as f32 * 12.0);
+                create_test_span("a", x, y, 3.0, 6.0)
+            })
+            .collect();
+        drop(crate::extractors::warnings::drain_global_warnings());
+        let config = TableDetectionConfig::default();
+        detect_tables_from_intersections(&spans, &lines, &config);
+        let warnings = crate::extractors::warnings::drain_global_warnings();
+        let messages = warnings.into_iter().map(|w| w.message);
+        messages.collect::<Vec<String>>()
+    };
+    assert_eq!(said_of(100), Vec::<String>::new());
+    let expected = "ruled boxes lie in one another so deep that 25 of them are not read as tables";
+    assert_eq!(said_of(1_000), [expected]);
+}
+
+/// A band of very many lines is parted into its rows in time that grows with them, each
+/// row with the texts of its line.
+#[test]
+fn test_a_band_of_very_many_lines_is_parted_in_linear_time() {
+    const LINES: usize = 20_000;
+    let mut spans = Vec::new();
+    let mut columns = vec![Vec::new(), Vec::new()];
+    for line in 0..LINES {
+        let y = 12.0 * (LINES - line) as f32;
+        for (column, (side, x)) in [("L", 20.0), ("R", 200.0)].into_iter().enumerate() {
+            columns[column].push(spans.len());
+            spans.push(create_test_span(&format!("{side}{line}"), x, y, 60.0, 9.0));
+        }
+    }
+    let mut band = TableRow::new(false);
+    for _ in 0..2 {
+        band.cells.push(TableCell::new(String::new(), false));
+    }
+    let config = TableDetectionConfig::default();
+    let started = crate::test_clock::thread_cpu();
+    let rows = split_rows_by_text_positions(vec![band], &[columns], &spans, &config, &[]);
+    let took = crate::test_clock::thread_cpu().saturating_sub(started);
+    let texts = rows.iter().map(|row| {
+        let cells = row.cells.iter().map(|cell| cell.text.clone());
+        cells.collect::<Vec<_>>()
+    });
+    let expected = (0..LINES).map(|line| vec![format!("L{line}"), format!("R{line}")]);
+    let apart = texts.zip(expected).find(|(row, line)| row != line);
+    assert_eq!((rows.len(), apart), (LINES, None));
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }

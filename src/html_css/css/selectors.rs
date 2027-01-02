@@ -29,6 +29,8 @@
 //! - `::part()`, `::slotted()` (no shadow DOM in HTML→PDF)
 //! - `:dir()`, `:lang()` — accept-and-no-match
 //! - Namespace selectors (`ns|*`) — rare in 2026 web content
+//! - `:has()` nested in another `:has()` — a parse error, as Selectors
+//!   L4 specifies; see `parse_pseudo_class`
 
 use std::borrow::Cow;
 use thiserror::Error;
@@ -590,13 +592,37 @@ fn parse_pseudo_class(
                 "is" => PseudoClass::Is(parse_selector_list(body)?),
                 "where" => PseudoClass::Where(parse_selector_list(body)?),
                 "not" => PseudoClass::Not(parse_selector_list(body)?),
-                "has" => PseudoClass::Has(parse_selector_list(body)?),
+                "has" => {
+                    let list = parse_selector_list(body)?;
+                    // Selectors 4 §4.5: ":has() is not valid within :has()". The
+                    // matcher walks all descendants for each.
+                    if contains_has(&list) {
+                        return Err(SelectorParseError::Other(":has() nested inside :has()"));
+                    }
+                    PseudoClass::Has(list)
+                },
                 _ => PseudoClass::Functional { name: lower },
             };
             Ok((pc, 1))
         },
         _ => Err(SelectorParseError::Other("expected pseudo-class name")),
     }
+}
+
+/// True if any selector in `list` uses `:has()`, either directly or
+/// inside the argument of `:is()` / `:where()` / `:not()` at any depth.
+fn contains_has(list: &SelectorList) -> bool {
+    list.selectors
+        .iter()
+        .flat_map(|sel| &sel.compounds)
+        .flat_map(|compound| &compound.subclasses)
+        .any(|sub| match sub {
+            SubclassSelector::PseudoClass(PseudoClass::Has(_)) => true,
+            SubclassSelector::PseudoClass(
+                PseudoClass::Is(inner) | PseudoClass::Where(inner) | PseudoClass::Not(inner),
+            ) => contains_has(inner),
+            _ => false,
+        })
 }
 
 fn parse_pseudo_element(

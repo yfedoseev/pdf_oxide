@@ -25,6 +25,7 @@
 //! property is inherited and the element doesn't declare it, the
 //! parent's computed value flows down.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use super::counters::{evaluate_content, parse_content, CounterState};
@@ -45,6 +46,8 @@ use super::tokenizer::Token;
 #[derive(Debug, Clone, Default)]
 pub struct ComputedStyles<'i> {
     properties: HashMap<String, ResolvedValue<'i>>,
+    /// Whether only the properties the conversion reads are here.
+    is_for_conversion: bool,
 }
 
 /// One winning declaration after the cascade picked it.
@@ -68,6 +71,10 @@ pub struct ResolvedValue<'i> {
 impl<'i> ComputedStyles<'i> {
     /// Look up a property by name (lowercase).
     pub fn get(&self, name: &str) -> Option<&ResolvedValue<'i>> {
+        debug_assert!(
+            !self.is_for_conversion || is_read_by_conversion(name),
+            "`{name}` is missing in `READ_BY_CONVERSION`"
+        );
         self.properties.get(name)
     }
 
@@ -104,10 +111,28 @@ pub fn cascade<'i, E: Element>(
     element: E,
     parent_styles: Option<&ComputedStyles<'i>>,
 ) -> ComputedStyles<'i> {
-    // Step 1: collect every (matching declaration + provenance).
-    // Provenance lives at the rule level — the same selector might
-    // hit multiple declarations.
-    let mut candidates: HashMap<String, Vec<Candidate<'i>>> = HashMap::new();
+    cascade_of(stylesheet, element, parent_styles, false)
+}
+
+/// [`cascade`] of the properties the conversion to PDF reads alone: a rule may declare
+/// thousands of others, for thousands of elements.
+pub(crate) fn cascade_for_conversion<'i, E: Element>(
+    stylesheet: &'i Stylesheet<'i>,
+    element: E,
+    parent_styles: Option<&ComputedStyles<'i>>,
+) -> ComputedStyles<'i> {
+    cascade_of(stylesheet, element, parent_styles, true)
+}
+
+fn cascade_of<'i, E: Element>(
+    stylesheet: &'i Stylesheet<'i>,
+    element: E,
+    parent_styles: Option<&ComputedStyles<'i>>,
+    is_for_conversion: bool,
+) -> ComputedStyles<'i> {
+    // Step 1: find the winner per property among the matching rules'
+    // declarations.
+    let mut winners: HashMap<&'i str, Candidate<'i>> = HashMap::new();
     let mut source_order: usize = 0;
     for rule in &stylesheet.rules {
         if let Rule::Qualified(qrule) = rule {
@@ -134,53 +159,52 @@ pub fn cascade<'i, E: Element>(
                 .map(|sel| sel.specificity)
                 .max();
             if let Some(specificity) = best_specificity {
-                for decl in &qrule.declarations {
-                    source_order += 1;
-                    candidates
-                        .entry(decl.name.to_string())
-                        .or_default()
-                        .push(Candidate {
-                            decl,
-                            specificity,
-                            source_order,
-                        });
-                }
-            } else {
-                source_order += qrule.declarations.len();
+                let mut take = |position: usize| {
+                    let decl = &qrule.declarations[position];
+                    let candidate = Candidate {
+                        decl,
+                        specificity,
+                        source_order: source_order + position + 1,
+                    };
+                    match winners.entry(decl.name.as_ref()) {
+                        Entry::Vacant(free) => {
+                            free.insert(candidate);
+                        },
+                        Entry::Occupied(mut taken) => {
+                            if candidate.rank() > taken.get().rank() {
+                                taken.insert(candidate);
+                            }
+                        },
+                    }
+                };
+                let read = if is_for_conversion {
+                    let positions = qrule.read_declarations();
+                    positions.iter().copied().for_each(&mut take);
+                    positions.len()
+                } else {
+                    (0..qrule.declarations.len()).for_each(&mut take);
+                    qrule.declarations.len()
+                };
+                crate::work::add(crate::work::Work::CascadeDeclarations, read);
             }
+            source_order += qrule.declarations.len();
         }
     }
 
-    // Step 2: pick the winner per property.
-    let mut properties: HashMap<String, ResolvedValue<'i>> = HashMap::new();
-    #[expect(
-        clippy::iter_over_hash_type,
-        reason = "each property's candidates are sorted and the winner picked on their own"
-    )]
-    for (name, mut cands) in candidates {
-        cands.sort_by(|a, b| {
-            // Important true > important false.
-            // Then specificity ascending; we'll pick the last (max).
-            // Then source_order ascending; we'll pick the last (max).
-            (a.decl.important, a.specificity, a.source_order).cmp(&(
-                b.decl.important,
-                b.specificity,
-                b.source_order,
-            ))
-        });
-        if let Some(winner) = cands.last() {
-            properties.insert(
-                name,
-                ResolvedValue {
-                    value: winner.decl.value.clone(),
-                    important: winner.decl.important,
-                    specificity: winner.specificity,
-                    source_order: winner.source_order,
-                    inherited: false,
-                },
-            );
-        }
-    }
+    // Step 2: their values.
+    let mut properties: HashMap<String, ResolvedValue<'i>> = winners
+        .into_iter()
+        .map(|(name, winner)| {
+            let value = ResolvedValue {
+                value: winner.decl.value.clone(),
+                important: winner.decl.important,
+                specificity: winner.specificity,
+                source_order: winner.source_order,
+                inherited: false,
+            };
+            (name.to_string(), value)
+        })
+        .collect();
 
     // Step 3: inheritance — for each property in the inherited list
     // that's NOT declared on this element, pull from parent.
@@ -196,7 +220,10 @@ pub fn cascade<'i, E: Element>(
         }
     }
 
-    ComputedStyles { properties }
+    ComputedStyles {
+        properties,
+        is_for_conversion,
+    }
 }
 
 /// Merge a list of inline-style declarations (from an HTML
@@ -337,8 +364,16 @@ pub fn pseudo_value_for<'i, E: Element>(
             source_order += qrule.declarations.len();
             continue;
         };
-        for decl in &qrule.declarations {
-            source_order += 1;
+        let read;
+        let positions = if is_read_by_conversion(property) {
+            qrule.read_declarations_in_any_case()
+        } else {
+            read = (0..qrule.declarations.len()).collect::<Vec<_>>();
+            &read
+        };
+        for &position in positions {
+            let decl = &qrule.declarations[position];
+            let source_order = source_order + position + 1;
             if !decl.name.eq_ignore_ascii_case(property) {
                 continue;
             }
@@ -358,6 +393,7 @@ pub fn pseudo_value_for<'i, E: Element>(
                 });
             }
         }
+        source_order += qrule.declarations.len();
     }
 
     best.map(|cand| cand.value)
@@ -367,6 +403,136 @@ pub fn pseudo_value_for<'i, E: Element>(
 // Inherited property list — from CSS Cascade L4 + the property specs
 // for the supported surface
 // ─────────────────────────────────────────────────────────────────────
+
+/// The properties the conversion to PDF reads, sorted.
+const READ_BY_CONVERSION: &[&str] = &[
+    "align-content",
+    "align-items",
+    "align-self",
+    "background-color",
+    "border",
+    "border-bottom",
+    "border-bottom-color",
+    "border-bottom-style",
+    "border-bottom-width",
+    "border-collapse",
+    "border-color",
+    "border-left",
+    "border-left-color",
+    "border-left-style",
+    "border-left-width",
+    "border-right",
+    "border-right-color",
+    "border-right-style",
+    "border-right-width",
+    "border-spacing",
+    "border-style",
+    "border-top",
+    "border-top-color",
+    "border-top-style",
+    "border-top-width",
+    "border-width",
+    "bottom",
+    "box-sizing",
+    "caption-side",
+    "clear",
+    "color",
+    "column-count",
+    "column-gap",
+    "column-rule",
+    "column-rule-style",
+    "column-span",
+    "column-width",
+    "columns",
+    "content",
+    "counter-increment",
+    "counter-reset",
+    "counter-set",
+    "direction",
+    "display",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-flow",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
+    "font",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "gap",
+    "grid-area",
+    "grid-auto-columns",
+    "grid-auto-flow",
+    "grid-auto-rows",
+    "grid-column",
+    "grid-column-end",
+    "grid-column-gap",
+    "grid-column-start",
+    "grid-gap",
+    "grid-row",
+    "grid-row-end",
+    "grid-row-gap",
+    "grid-row-start",
+    "grid-template",
+    "grid-template-areas",
+    "grid-template-columns",
+    "grid-template-rows",
+    "height",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "left",
+    "letter-spacing",
+    "line-height",
+    "list-style",
+    "list-style-type",
+    "margin",
+    "margin-bottom",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "opacity",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "padding",
+    "padding-bottom",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "page-break-after",
+    "page-break-before",
+    "position",
+    "quotes",
+    "right",
+    "row-gap",
+    "text-align",
+    "text-decoration",
+    "text-decoration-color",
+    "text-decoration-line",
+    "text-indent",
+    "top",
+    "transform",
+    "vertical-align",
+    "visibility",
+    "white-space",
+    "width",
+    "word-spacing",
+    "z-index",
+];
+
+/// Whether layout, painting or pagination asks for `property`.
+pub(crate) fn is_read_by_conversion(property: &str) -> bool {
+    READ_BY_CONVERSION.binary_search(&property).is_ok()
+}
 
 /// Properties that inherit by default. Inheritance can be forced for
 /// any property via the `inherit` keyword (handled by the var() resolver once
@@ -483,6 +649,13 @@ struct Candidate<'i> {
     decl: &'i Declaration<'i>,
     specificity: Specificity,
     source_order: usize,
+}
+
+impl Candidate<'_> {
+    /// Importance first, then the selector's specificity, then the later one.
+    fn rank(&self) -> (bool, Specificity, usize) {
+        (self.decl.important, self.specificity, self.source_order)
+    }
 }
 
 /// Helper: extract the first ident token from a property value, useful

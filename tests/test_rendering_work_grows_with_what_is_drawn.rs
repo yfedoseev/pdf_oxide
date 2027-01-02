@@ -341,3 +341,37 @@ fn test_an_image_with_a_soft_mask_is_expanded_at_its_own_size_before_it_is_maske
     let (expanded, _) = work_of_render(&doc, 0, Work::RgbaSamplesExpanded);
     assert_eq!(expanded, 1_000_000, "a soft-masked image expanded {expanded} samples");
 }
+
+/// An image drawn again at one size is prepared for the page twice at most, and looks as
+/// one that is another object each time does: plain, with a colour key and a soft mask.
+#[test]
+fn test_an_image_drawn_again_is_prepared_once_more_and_then_kept() {
+    const DRAWS: usize = 12;
+    let ramp: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    for entries in ["", "/Mask [20 60]", "/SMask 9 0 R"] {
+        let image = common::stream_body(
+            &format!(
+                "/Type /XObject /Subtype /Image /Width 200 /Height 200 /ColorSpace /DeviceGray \
+                 /BitsPerComponent 8 {entries}"
+            ),
+            &ramp,
+        );
+        let page_of = |name: &dyn Fn(usize) -> usize| {
+            let draw = |k: usize| format!("q 30 0 0 30 {} 100 cm /Im{} Do Q\n", k * 40, name(k));
+            let content: String = (0..DRAWS).map(draw).collect();
+            let names: Vec<String> = (0..DRAWS)
+                .map(|k| format!("/Im{k} {} 0 R", 10 + k))
+                .collect();
+            let mut objects: Vec<(u32, Vec<u8>)> =
+                (0..DRAWS as u32).map(|k| (10 + k, image.clone())).collect();
+            objects.push((9, image_xobject(200, 200, "/DeviceGray", 1, 8, 0x80)));
+            let resources = format!("<< /XObject << {} >> >>", names.join(" "));
+            let doc = document(&[content], &resources, objects);
+            work_of_render(&doc, 0, Work::RgbaSamplesExpanded)
+        };
+        let (apart, expected) = page_of(&|k| k);
+        let (again, picture) = page_of(&|_| 0);
+        assert_eq!(again * DRAWS, apart * 2, "{entries}");
+        assert!(picture == expected, "{entries}: the pictures differ");
+    }
+}

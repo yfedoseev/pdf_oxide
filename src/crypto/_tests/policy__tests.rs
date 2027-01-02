@@ -49,7 +49,8 @@ fn fips_strict_matrix() {
             assert_eq!(p.evaluate(a, AlgorithmUse::Write), Decision::Allow, "fips W {a:?}");
         } else {
             assert_eq!(p.evaluate(a, AlgorithmUse::Write), Decision::Deny, "fips W {a:?}");
-            let want_read = if a == AlgorithmId::HashSha1 {
+            let want_read = if [AlgorithmId::HashSha1, AlgorithmId::SigRsaPkcs1v15Sha1].contains(&a)
+            {
                 Decision::Allow
             } else {
                 Decision::Deny

@@ -152,6 +152,27 @@ pub enum Algorithm {
     Aes256,
 }
 
+/// Fails when the active crypto policy denies, for `use_`, a hash that the keys
+/// of a file of the standard security handler's `revision` are made with:
+/// SHA-256 from revision 5 (§7.6.4.3, and ISO 32000-2), and from revision 6
+/// SHA-384 and SHA-512 too. The MD5 of the earlier ones is asked for where the
+/// revision is.
+fn ensure_key_hashes_allowed(revision: u32, use_: crate::crypto::AlgorithmUse) -> Result<()> {
+    use crate::crypto::AlgorithmId;
+    let hashes: &[AlgorithmId] = match revision {
+        0..=4 => &[],
+        5 => &[AlgorithmId::HashSha256],
+        _ => &[
+            AlgorithmId::HashSha256,
+            AlgorithmId::HashSha384,
+            AlgorithmId::HashSha512,
+        ],
+    };
+    hashes
+        .iter()
+        .try_for_each(|hash| crate::crypto::ensure_allowed(*hash, use_))
+}
+
 impl Algorithm {
     /// Get the key length in bytes for this algorithm.
     pub fn key_length(&self) -> usize {
@@ -162,6 +183,37 @@ impl Algorithm {
             Algorithm::Aes128 => 16,  // 128 bits = 16 bytes
             Algorithm::Aes256 => 32,  // 256 bits = 32 bytes
         }
+    }
+
+    /// Whether the key of each object is an MD5 (§7.6.2, Algorithm 1): AES-256 uses the
+    /// file's key.
+    pub(crate) fn makes_keys_with_md5(self) -> bool {
+        match self {
+            Algorithm::None | Algorithm::Aes256 => false,
+            Algorithm::RC4_40 | Algorithm::Rc4_128 | Algorithm::Aes128 => true,
+        }
+    }
+
+    /// Fails when the active crypto policy denies for `use_` the cipher, or the MD5 that
+    /// its keys are made with.
+    pub(crate) fn ensure_allowed(self, use_: crate::crypto::AlgorithmUse) -> Result<()> {
+        self.ensure_cipher_allowed(use_)?;
+        if self.makes_keys_with_md5() {
+            crate::crypto::ensure_allowed(crate::crypto::AlgorithmId::HashMd5, use_)?;
+        }
+        Ok(())
+    }
+
+    /// As [`Self::ensure_allowed`] of the cipher alone, where the key is used as it is.
+    pub(crate) fn ensure_cipher_allowed(self, use_: crate::crypto::AlgorithmUse) -> Result<()> {
+        use crate::crypto::AlgorithmId;
+        let cipher = match self {
+            Algorithm::None => return Ok(()),
+            Algorithm::RC4_40 | Algorithm::Rc4_128 => AlgorithmId::CipherRc4,
+            Algorithm::Aes128 => AlgorithmId::CipherAes128Cbc,
+            Algorithm::Aes256 => AlgorithmId::CipherAes256Cbc,
+        };
+        crate::crypto::ensure_allowed(cipher, use_)
     }
 
     /// Check if this is an AES algorithm.
@@ -231,6 +283,27 @@ pub struct EncryptDict {
 }
 
 impl EncryptDict {
+    /// The entries of the dictionary that are read (Tables 20, 21 and 23).
+    pub(crate) const ENTRIES: [&'static str; 17] = [
+        "Filter",
+        "SubFilter",
+        "V",
+        "Length",
+        "CF",
+        "StmF",
+        "StrF",
+        "EFF",
+        "R",
+        "O",
+        "U",
+        "OE",
+        "UE",
+        "P",
+        "Perms",
+        "EncryptMetadata",
+        "Recipients",
+    ];
+
     /// Parse an encryption dictionary from a PDF object.
     ///
     /// PDF Spec: Section 7.6.1 - General
@@ -858,6 +931,10 @@ impl EncryptDictBuilder {
                 revision
             )));
         }
+
+        ensure_key_hashes_allowed(revision, crate::crypto::AlgorithmUse::Write)?;
+        self.algorithm
+            .ensure_allowed(crate::crypto::AlgorithmUse::Write)?;
 
         // Table 20: /EncryptMetadata is meaningful only with crypt filters
         // (V 4 and later). With RC4 (V 1 or 2) a reader has no way to learn

@@ -25,6 +25,29 @@ fn post_table(count: u16) -> Vec<u8> {
     data
 }
 
+/// A name longer than a name may be (Annex C, Table C.1: 127 bytes) is none:
+/// every glyph of a font may take one string for its name.
+#[test]
+fn test_a_glyph_name_past_the_limit_is_not_used() {
+    let mut data = vec![0u8; 32];
+    data[0..4].copy_from_slice(&[0, 2, 0, 0]);
+    for number in [2u16, 258, 259] {
+        data.extend_from_slice(&number.to_be_bytes());
+    }
+    for length in [127u8, 128] {
+        data.push(length);
+        data.extend_from_slice(&vec![b'n'; usize::from(length)]);
+    }
+    let names = EmbeddedNames {
+        post: PostNames::parse(&data),
+        post_table: None,
+        cff: None,
+        cff_table: None,
+    };
+    assert_eq!(names.usable_name(0), Some("n".repeat(127).as_str()));
+    assert_eq!(names.usable_name(1), None);
+}
+
 /// The once-read names give every glyph the name the post table reader
 /// gives it, and name a large font's glyphs in linear time.
 #[test]
@@ -7034,6 +7057,43 @@ fn test_a_cff_glyph_that_only_moves_the_pen_is_blank() {
     assert_eq!(font.embedded_glyph_is_blank(32), Some(false));
 }
 
+/// A glyph is sure to mark nothing when its program states no outline for it. One that
+/// draws, one whose outline cannot be read to its end, and one that the program does not
+/// have are not, whatever their text is.
+#[test]
+fn test_only_a_glyph_with_no_outline_is_sure_to_mark_nothing() {
+    let marks_nothing = |glyph_32: &[u8], code: u32| {
+        let mut font = make_type0_font(None, "Identity-H", None);
+        font.embedded_font_data = Some(Arc::new(cff_with_glyph_32(glyph_32)));
+        font.marks_nothing(code)
+    };
+    assert!(marks_nothing(&[14], 32));
+    assert!(marks_nothing(&[239, 139, 21, 14], 32), "a move alone");
+    assert!(!marks_nothing(CFF_BOX, 32));
+    assert!(!marks_nothing(&[239, 139, 21, 2], 32), "no operator that it may have");
+    assert!(!marks_nothing(&[14], 40), "the program ends before it");
+
+    let truetype = |program: &[u8], code: u32| {
+        let mut font = make_type0_font(None, "Identity-H", None);
+        font.embedded_font_data = Some(Arc::new(program.to_vec()));
+        font.marks_nothing(code)
+    };
+    let sans = crate::fonts::bundled::DEJAVU_SANS;
+    let face = ttf_parser::Face::parse(sans, 0).unwrap();
+    let glyph = |letter: char| face.glyph_index(letter).unwrap();
+    let [space, letter] = [' ', 'A'].map(|letter| u32::from(glyph(letter).0));
+    assert!(truetype(sans, space));
+    assert!(!truetype(sans, letter));
+    // The letter's outline states more contours than are there.
+    let outline = super::super::outline_cost::stated_outline(&face, glyph('A').0).unwrap();
+    let at = outline.as_ptr() as usize - sans.as_ptr() as usize;
+    let mut damaged = sans.to_vec();
+    damaged[at..][..2].copy_from_slice(&[0x7F, 0xFF]);
+    let parsed = ttf_parser::Face::parse(&damaged, 0).unwrap();
+    assert_eq!(parsed.outline_glyph(glyph('A'), &mut Drawn::default()), None);
+    assert!(!truetype(&damaged, letter));
+}
+
 /// The ink of an embedded glyph spans its outline: the box charstring
 /// runs from 0 to 100 units, a tenth of an em under the default font
 /// matrix. A glyph that marks nothing gives no extent.
@@ -7785,6 +7845,26 @@ fn test_an_opentype_cff_program_names_its_glyphs_as_the_face_does() {
     assert!(font.embedded_program_has_glyph_names());
 }
 
+/// A name that is longer than one may be (Annex C) names no glyph, whether the charset is
+/// followed here or the table is asked glyph by glyph; the other glyphs keep theirs.
+#[test]
+fn test_a_glyph_name_that_is_too_long_is_not_read() {
+    use super::super::cff_encoding::{cff_with_charset, strings_can_be_read_for_all};
+    let strings = [String::from("own"), "n".repeat(128), "n".repeat(5000)];
+    let charset: Vec<u8> = std::iter::once(0)
+        .chain([391u16, 392, 393].into_iter().flat_map(u16::to_be_bytes))
+        .collect();
+    let program = wrap_cff_in_opentype(&cff_with_charset(Some(&charset), &strings, 4));
+    let font = make_font(|f| f.embedded_font_data = Some(Arc::new(program.clone())));
+    let names: Vec<_> = (0..4).map(|gid| font.embedded_glyph_name(gid)).collect();
+    assert_eq!(names, [None, Some("own"), None, None]);
+    let face = ttf_parser::Face::parse(&program, 0).expect("a face");
+    assert_eq!(EmbeddedNames::new(&face).name(3), None);
+    let table = cff_with_charset(Some(&charset), &strings, 4);
+    assert!(strings_can_be_read_for_all(&table, 4));
+    assert!(!strings_can_be_read_for_all(&table, u16::MAX));
+}
+
 /// Whether a program names any glyph is answered once per font: a
 /// program of many glyphs and no names, asked on every font switch, is
 /// not read again for each ask.
@@ -7932,4 +8012,81 @@ fn test_the_standard_fonts_have_their_built_in_widths() {
     ] {
         assert_eq!(standard14_width(name, b'A'), None, "{name}");
     }
+}
+
+/// §9.7.4.3: one range gives a font widths for every CID, and any number of
+/// fonts may name the CIDFont that has it. What those in memory hold is
+/// bounded; a font let go makes room for another.
+#[test]
+fn test_what_fonts_hold_by_cid_is_bounded_together() {
+    let doc = minimal_pdf_doc();
+    let entry = |key: &str, value| (key.to_string(), value);
+    let name = |text: &str| Object::Name(text.to_string());
+    let whole_range = |values: &[i64]| {
+        let numbers = [0, 65535].iter().chain(values);
+        Object::Array(numbers.map(|&n| Object::Integer(n)).collect())
+    };
+    let descendant = Object::Dictionary(HashMap::from([
+        entry("Type", name("Font")),
+        entry("Subtype", name("CIDFontType2")),
+        entry("BaseFont", name("Demo")),
+        entry("W", whole_range(&[500])),
+        entry("W2", whole_range(&[-1000, 500, 880])),
+    ]));
+    let font = Object::Dictionary(HashMap::from([
+        entry("Type", name("Font")),
+        entry("Subtype", name("Type0")),
+        entry("BaseFont", name("Demo")),
+        entry("Encoding", name("Identity-H")),
+        entry("DescendantFonts", Object::Array(vec![descendant])),
+    ]));
+    let build = || FontInfo::from_dict(&font, &doc);
+    let first = build().expect("the first");
+    assert_eq!(first.cid_widths.as_ref().map(HashMap::len), Some(65536));
+    let one = doc.cid_tables_held();
+    assert!(one >= 65536 * (8 + 16), "{one}");
+    doc.set_max_cid_tables(2 * one);
+    let second = build().expect("the second");
+    assert_eq!(
+        build().map(drop).unwrap_err().to_string(),
+        "Font error: the fonts of the document hold too many widths and glyphs by CID"
+    );
+    drop(second);
+    assert_eq!(doc.cid_tables_held(), one);
+    build().expect("in the room of the second");
+
+    // A copy has tables of its own.
+    let copy = first.clone();
+    assert_eq!(doc.cid_tables_held(), 2 * one);
+    drop((first, copy));
+    assert_eq!(doc.cid_tables_held(), 0);
+}
+
+/// An encoding is read once for each font that has it: of a `/Differences` array far
+/// longer than the 256 codes there are (§9.6.6.1) the rest is left out, which is said.
+#[test]
+fn test_differences_past_what_a_font_has_codes_for_are_not_read() {
+    let doc = PdfDocument::from_bytes(minimal_pdf()).expect("opened");
+    let names_of_65 = |elements: usize| {
+        let mut differences = vec![Object::Integer(66), Object::Name("B".into())];
+        differences.resize(elements - 2, Object::Integer(67));
+        differences.extend([Object::Integer(65), Object::Name("C".into())]);
+        let encoding = HashMap::from([("Differences".to_string(), Object::Array(differences))]);
+        let (_, _, names) =
+            FontInfo::parse_encoding(&Object::Dictionary(encoding), &doc, None).expect("read");
+        (names.get(&65).cloned(), names.get(&66).cloned())
+    };
+    let named = |name: &str| Some(name.to_string());
+    assert_eq!(names_of_65(MAX_DIFFERENCES), (named("C"), named("B")));
+    assert!(doc.structured_warnings().is_empty());
+    assert_eq!(names_of_65(MAX_DIFFERENCES + 2), (None, named("B")));
+    let warnings: Vec<String> = doc
+        .structured_warnings()
+        .into_iter()
+        .map(|warning| warning.message)
+        .collect();
+    assert_eq!(
+        warnings,
+        ["a /Differences array has 4098 elements; those past the first 4096 are not read"]
+    );
 }

@@ -14,11 +14,33 @@
 
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
+use crate::limits::Allowance;
 use crate::object::Object;
 use quick_xml::events::Event;
 use quick_xml::Reader;
 
 pub use crate::model::xmp::XmpMetadata;
+
+/// The longest XMP packet that is read. One of a real document takes kilobytes, or some
+/// megabytes with the history of its pictures.
+const MAX_XMP_BYTES: usize = 64 << 20;
+
+/// How deep the elements of a packet may stand in each other. A property and the lists
+/// in it take a few levels.
+const MAX_XMP_DEPTH: usize = 1024;
+
+/// How many values the properties of a packet may have together.
+const MAX_XMP_VALUES: usize = 1 << 20;
+
+/// An element of a packet that is being read.
+struct OpenElement {
+    name: String,
+    /// Whether it is a property, not a part of the syntax around the properties.
+    is_property: bool,
+    /// Its latest value, where it is a property that has no field of its own. It is
+    /// kept under its name once, when the element ends.
+    custom: Option<String>,
+}
 
 /// XMP metadata extractor.
 pub struct XmpExtractor;
@@ -116,10 +138,16 @@ impl XmpExtractor {
                     },
                 }
             },
-            (Object::Stream { .. }, _) => metadata_resolved.decode_stream_data()?.to_vec(),
+            (Object::Stream { .. }, _) => doc.stream_data_at(&metadata_obj)?,
             _ => return Err(Error::InvalidPdf("Metadata is not a stream".to_string())),
         };
 
+        if xml_bytes.len() > MAX_XMP_BYTES {
+            return Err(Error::InvalidPdf(format!(
+                "the XMP packet has more than {} MB",
+                MAX_XMP_BYTES >> 20
+            )));
+        }
         let xml_str = decode_xmp_packet(&xml_bytes);
 
         // Parse the XMP XML
@@ -170,7 +198,10 @@ impl XmpExtractor {
         let mut reader = Reader::from_str(xmp_content);
 
         // Stack to track element hierarchy
-        let mut element_stack: Vec<String> = Vec::new();
+        let mut element_stack: Vec<OpenElement> = Vec::new();
+        // The places in it of the properties.
+        let mut open_properties: Vec<usize> = Vec::new();
+        let values = Allowance::of(MAX_XMP_VALUES);
         // The `xml:lang` of the `rdf:li` being read, and the language
         // alternatives whose `x-default` item has been seen.
         let mut lang: Option<String> = None;
@@ -180,29 +211,30 @@ impl XmpExtractor {
         // the pieces are joined here and the value set once the element ends.
         let mut text = String::new();
         let flush = |text: &mut String,
-                     element_stack: &[String],
+                     property: Option<&mut OpenElement>,
                      lang: Option<&str>,
                      metadata: &mut XmpMetadata,
                      x_default: &mut std::collections::HashSet<String>| {
             let value = text.trim().to_string();
             text.clear();
-            if value.is_empty() {
-                return;
+            let Some(property) = property.filter(|_| !value.is_empty()) else {
+                return Ok(());
+            };
+            if !values.take(1) {
+                return Err(too_many_values());
             }
-            // Find the relevant property element (skip rdf:li, rdf:Seq, rdf:Bag, rdf:Alt)
-            let property = element_stack
-                .iter()
-                .rev()
-                .find(|el| !el.starts_with("rdf:") && !el.starts_with("x:"));
-            if let Some(prop) = property {
-                set_property(metadata, prop, value, lang, x_default);
-            }
+            property.custom = set_property(metadata, &property.name, value, lang, x_default);
+            Ok(())
         };
 
         loop {
             let event = reader.read_event();
             if !matches!(event, Ok(Event::Text(_)) | Ok(Event::GeneralRef(_))) {
-                flush(&mut text, &element_stack, lang.as_deref(), &mut metadata, &mut x_default);
+                // The property around the text (not rdf:li, rdf:Seq, rdf:Bag, rdf:Alt).
+                let property = open_properties
+                    .last()
+                    .and_then(|&place| element_stack.get_mut(place));
+                flush(&mut text, property, lang.as_deref(), &mut metadata, &mut x_default)?;
             }
             match event {
                 Ok(Event::Start(e)) => {
@@ -211,16 +243,30 @@ impl XmpExtractor {
                         lang = attribute(&e, "xml:lang");
                     }
                     if name == "rdf:Description" {
-                        read_attribute_properties(&e, &mut metadata, &mut x_default);
+                        read_attribute_properties(&e, &mut metadata, &mut x_default, &values)?;
                     }
-                    element_stack.push(name);
+                    if element_stack.len() == MAX_XMP_DEPTH {
+                        return Err(Error::InvalidPdf(format!(
+                            "the elements of the XMP packet stand more than {MAX_XMP_DEPTH} deep \
+                             in each other"
+                        )));
+                    }
+                    let is_property = !name.starts_with("rdf:") && !name.starts_with("x:");
+                    if is_property {
+                        open_properties.push(element_stack.len());
+                    }
+                    element_stack.push(OpenElement {
+                        name,
+                        is_property,
+                        custom: None,
+                    });
                 },
                 Ok(Event::Empty(e)) => {
                     // `<rdf:Description a:b="…"/>` carries its properties as
                     // attributes, the form ISO 16684-1 makes equivalent to
                     // element content.
                     if e.name().as_ref() == "rdf:Description" {
-                        read_attribute_properties(&e, &mut metadata, &mut x_default);
+                        read_attribute_properties(&e, &mut metadata, &mut x_default, &values)?;
                     }
                 },
                 Ok(Event::Text(e)) => {
@@ -248,7 +294,14 @@ impl XmpExtractor {
                     if e.name().as_ref() == "rdf:li" {
                         lang = None;
                     }
-                    element_stack.pop();
+                    if let Some(ended) = element_stack.pop() {
+                        if ended.is_property {
+                            open_properties.pop();
+                        }
+                        if let Some(value) = ended.custom {
+                            metadata.custom.insert(ended.name, value);
+                        }
+                    }
                 },
                 Ok(Event::Eof) => break,
                 Err(e) => {
@@ -259,13 +312,28 @@ impl XmpExtractor {
             }
         }
 
+        // A packet cut short keeps what its open properties had.
+        for open in element_stack {
+            if let Some(value) = open.custom {
+                metadata.custom.insert(open.name, value);
+            }
+        }
         Ok(Some(metadata))
     }
 }
 
+fn too_many_values() -> Error {
+    Error::InvalidPdf(format!(
+        "the properties of the XMP packet have more than {MAX_XMP_VALUES} values"
+    ))
+}
+
 /// The value of the attribute `key` of `e`, unescaped.
 fn attribute(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
+    // Without the check that no name is repeated, which compares each name with
+    // all before it.
     e.attributes()
+        .with_checks(false)
         .flatten()
         .find(|a| a.key.as_ref() == key)
         .and_then(|a| {
@@ -280,19 +348,32 @@ fn read_attribute_properties(
     e: &quick_xml::events::BytesStart<'_>,
     metadata: &mut XmpMetadata,
     x_default: &mut std::collections::HashSet<String>,
-) {
-    for a in e.attributes().flatten() {
+    values: &Allowance,
+) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for a in e.attributes().with_checks(false).flatten() {
         let key = a.key.as_ref().to_string();
+        // A name given twice stands for its first value.
+        if !seen.insert(key.clone()) {
+            continue;
+        }
         if key.starts_with("xmlns") || key.starts_with("rdf:") || key.starts_with("xml:") {
             continue;
         }
         if let Ok(value) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
             let value = value.trim().to_string();
-            if !value.is_empty() {
-                set_property(metadata, &key, value, None, x_default);
+            if value.is_empty() {
+                continue;
+            }
+            if !values.take(1) {
+                return Err(too_many_values());
+            }
+            if let Some(value) = set_property(metadata, &key, value, None, x_default) {
+                metadata.custom.insert(key, value);
             }
         }
     }
+    Ok(())
 }
 
 /// Whether an item of the language alternative `prop` should replace the
@@ -315,14 +396,14 @@ fn lang_alt_wins(
 
 /// Store the simple property `prop` with `text`, read from element content or
 /// an attribute. `lang` is the `xml:lang` of the language-alternative item it
-/// came from, if any.
+/// came from, if any. Returns the text of a property that has no field of its own.
 fn set_property(
     metadata: &mut XmpMetadata,
     prop: &str,
     text: String,
     lang: Option<&str>,
     x_default: &mut std::collections::HashSet<String>,
-) {
+) -> Option<String> {
     match prop {
         // Dublin Core
         "dc:title" => {
@@ -372,11 +453,9 @@ fn set_property(
         },
         "xmpRights:WebStatement" => metadata.xmp_rights_web_statement = Some(text),
 
-        // Store unknown properties
-        _ => {
-            metadata.custom.insert(prop.to_string(), text);
-        },
+        _ => return Some(text),
     }
+    None
 }
 
 /// Decode an XMP packet in the encoding it was written in.

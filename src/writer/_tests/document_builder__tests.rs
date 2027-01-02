@@ -1566,3 +1566,76 @@ fn test_image_as_artifact_emits_artifact_bdc() {
         "decorative image must be wrapped in /Artifact BDC"
     );
 }
+
+/// A run is broken into lines where its words, measured together, no longer fit.
+#[test]
+fn test_a_rich_paragraph_breaks_where_its_lines_are_full() {
+    let words: Vec<String> = (0..400)
+        .map(|i| format!("w{}", "xi".repeat(i % 7)))
+        .collect();
+    let text = words.join(" ");
+    let mut doc = DocumentBuilder::new();
+    let page = doc.letter_page().font("Helvetica", 11.0).at(72.0, 720.0);
+    page.rich_paragraph(&[TextRun::normal(&text)]).done();
+    let lines: Vec<String> = doc
+        .page_elements(0)
+        .iter()
+        .filter_map(|e| match e {
+            ContentElement::Text(t) => Some(t.text.trim_end().to_string()),
+            _ => None,
+        })
+        .collect();
+    let fonts = crate::writer::FontManager::new();
+    let room = 612.0 - 2.0 * 72.0;
+    let mut expected = vec![String::new()];
+    for word in &words {
+        let line = expected.last_mut().expect("a line");
+        let longer = match line.is_empty() {
+            true => word.clone(),
+            false => format!("{line} {word}"),
+        };
+        if 72.0 + fonts.text_width(&longer, "Helvetica", 11.0) > 72.0 + room {
+            expected.push(word.clone());
+        } else {
+            *line = longer;
+        }
+    }
+    assert_eq!(lines, expected);
+}
+
+/// Words that never fill a line are measured once each.
+#[test]
+fn test_a_line_that_never_fills_is_measured_in_proportion() {
+    let text = "word ".repeat(200_000);
+    let mut doc = DocumentBuilder::new();
+    let began = crate::test_clock::thread_cpu();
+    let page = doc.letter_page().font("Helvetica", 0.0).at(72.0, 720.0);
+    page.rich_paragraph(&[TextRun::normal(&text)]).done();
+    assert!(crate::test_clock::thread_cpu() - began < std::time::Duration::from_secs(20));
+}
+
+/// Many fonts are named in one object that the pages share, and are found through it.
+#[cfg(feature = "rendering")]
+#[test]
+fn test_the_pages_of_many_fonts_share_their_names() {
+    const FONT: &[u8] = include_bytes!("../../../tests/fixtures/fonts/DejaVuSansMono.ttf");
+    let mut doc = DocumentBuilder::new();
+    for i in 0..40 {
+        let font = EmbeddedFont::from_data(Some(format!("Font{i}")), FONT.to_vec()).expect("font");
+        doc = doc.register_embedded_font(format!("Font{i}"), font);
+    }
+    for i in [3, 39] {
+        let page = doc.letter_page().font(&format!("Font{i}"), 12.0);
+        page.at(72.0, 700.0).text(&format!("In font {i}")).done();
+    }
+    let pdf = crate::PdfDocument::from_bytes(doc.build().expect("built")).expect("a PDF");
+    let fonts = |page: usize| {
+        let resources = pdf.get_page_resources(page).expect("resources");
+        let resources = pdf.resolve_object(&resources).expect("resolved");
+        resources.as_dict().and_then(|d| d.get("Font")).cloned()
+    };
+    assert!(fonts(0).is_some_and(|f| f.as_reference().is_some()));
+    assert_eq!(fonts(0), fonts(1));
+    assert_eq!(pdf.extract_text(0).expect("text"), "In font 3");
+    assert_eq!(pdf.extract_text(1).expect("text"), "In font 39");
+}

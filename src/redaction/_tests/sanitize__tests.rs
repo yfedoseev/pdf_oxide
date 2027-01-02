@@ -266,3 +266,26 @@ fn test_name_trees_of_renditions_and_presentations_are_removed() {
     assert!(n.contains_key("Dests"));
     assert!(scrub.removed_roots.contains(&31) && scrub.removed_roots.contains(&32));
 }
+
+/// An object may be a reference to another (§7.3.10), and the names behind two of them are
+/// taken out as those behind one. What cannot be read is not kept either.
+#[test]
+fn test_names_behind_two_references_are_scrubbed() {
+    let catalog = HashMap::from([("Names".to_string(), r(5))]);
+    let names = HashMap::from([
+        ("JavaScript".to_string(), r(7)),
+        ("Dests".to_string(), r(8)),
+    ]);
+    let read = |names: Object| {
+        let objects = HashMap::from([(5, r(6)), (6, names)]);
+        sanitize_catalog(&catalog, &RedactionOptions::default(), |id| objects.get(&id).cloned())
+            .catalog
+    };
+    let left = HashMap::from([("Dests".to_string(), r(8))]);
+    assert_eq!(
+        read(Object::Dictionary(names)),
+        HashMap::from([("Names".to_string(), Object::Dictionary(left))])
+    );
+    assert_eq!(read(r(5)), HashMap::new());
+    assert_eq!(read(Object::Null), HashMap::new());
+}

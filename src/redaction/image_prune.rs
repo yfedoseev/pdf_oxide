@@ -120,7 +120,7 @@ pub fn classify_image_placement(
             let mut u1 = f32::NEG_INFINITY;
             let mut v1 = f32::NEG_INFINITY;
             let mut any = false;
-            for r in &regions.regions {
+            for r in regions.looked_at().unwrap_or_default() {
                 let padded = r.padded_rect(min_padding);
                 // Does this region's device box meet the image at all?
                 let dev_img = transform_bbox(&unit, image_ctm);

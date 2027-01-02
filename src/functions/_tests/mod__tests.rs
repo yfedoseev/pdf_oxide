@@ -457,8 +457,10 @@ fn instruction_budget_caught() {
     }
     body.push('}');
     let err = evaluate_type4(body.as_bytes(), &[1.0]).unwrap_err();
-    assert!(matches!(err, Error::Type4Runtime(_)), "got: {err}");
-    assert!(err.to_string().contains("instruction budget"), "got: {err}");
+    assert_eq!(
+        err.to_string(),
+        "Invalid PDF: Type 4 function holds more than 100000 instructions"
+    );
 }
 
 #[test]
@@ -553,4 +555,22 @@ fn cvi_accepts_two_pow_63_minus_one() {
     assert_eq!(result.len(), 1);
     // The result should be a valid i64 close to i64::MAX
     assert!(result[0] > 0.0 && result[0] < i64::MAX as f64);
+}
+
+/// A program is refused as it is read, before it is held whole: its blocks
+/// count with what is in them.
+#[test]
+fn test_programs_of_too_many_instructions_do_not_compile() {
+    let flat = |n: usize| format!("{{ {}}}", "0 ".repeat(n));
+    // Each takes a literal, two blocks with a literal each, and `ifelse`.
+    let nested = |n: usize| format!("{{ {}}}", "true {1} {2} ifelse ".repeat(n / 6));
+    let said = "Invalid PDF: Type 4 function holds more than 100000 instructions";
+    for (at, past) in [
+        (flat(MAX_INSTRUCTIONS), flat(MAX_INSTRUCTIONS + 1)),
+        (nested(MAX_INSTRUCTIONS), nested(MAX_INSTRUCTIONS + 6)),
+    ] {
+        assert!(Program::compile(at.as_bytes()).is_ok());
+        let refused = Program::compile(past.as_bytes()).map(drop).unwrap_err();
+        assert_eq!(refused.to_string(), said);
+    }
 }

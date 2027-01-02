@@ -97,7 +97,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::document::PdfDocument;
+use crate::document::{PdfDocument, Resolved};
+use crate::limits::{name_in_state, MAX_COLOUR_COMPONENTS};
 use crate::object::Object;
 
 /// Classification of a PDF blend-mode name into the three categories
@@ -246,6 +247,9 @@ pub(crate) struct CmykSidecar {
     /// ASCII and dedups; `/All` and `/None` are filtered out by that
     /// helper per §8.6.6.4.
     spot_names: Vec<String>,
+    /// The place of each name in `spot_names`, its first where it stands twice:
+    /// every colorant of every paint is looked up.
+    spot_places: HashMap<String, usize>,
     /// Stack of per-ink tint planes. Length is `spot_names.len() · w
     /// · h`. Plane `i` lives at `spots[i·w·h .. (i+1)·w·h]`, one byte
     /// per pixel (0 = no ink, 255 = full tint). Initialised to zero
@@ -267,10 +271,15 @@ impl CmykSidecar {
         let pixels = (width as usize) * (height as usize);
         let cmyk = vec![0u8; 4 * pixels];
         let spots = vec![0u8; spot_names.len() * pixels];
+        let mut spot_places = HashMap::with_capacity(spot_names.len());
+        for (place, name) in spot_names.iter().enumerate() {
+            spot_places.entry(name.clone()).or_insert(place);
+        }
         Self {
             dims: (width, height),
             cmyk,
             spot_names,
+            spot_places,
             spots,
         }
     }
@@ -329,7 +338,7 @@ impl CmykSidecar {
     /// for it per §8.6.6.3 — the composite path's alternate colour
     /// space then provides the approximation on the visible pixmap).
     pub(crate) fn spot_index(&self, ink: &str) -> Option<usize> {
-        self.spot_names.iter().position(|n| n == ink)
+        self.spot_places.get(ink).copied()
     }
 
     /// Read-only view of every spot plane stacked end-to-end. Layout
@@ -495,8 +504,7 @@ pub(crate) fn discover_page_spot_inks(doc: &PdfDocument, page_index: usize) -> V
 /// A declaration, not a use: whether a page's plates are made from the
 /// composited page is decided from its content.
 pub(crate) fn page_declares_transparency(doc: &PdfDocument, resources: &Object) -> bool {
-    let mut visited: std::collections::HashSet<crate::object::ObjectRef> =
-        std::collections::HashSet::new();
+    let mut visited = LookedThrough::new();
     resources_declare_transparency_or_overprint(
         doc,
         resources,
@@ -509,15 +517,15 @@ pub(crate) fn page_declares_transparency(doc: &PdfDocument, resources: &Object) 
 fn ext_g_states_signal_transparency_only(
     doc: &PdfDocument,
     ext_g_states: &HashMap<String, Object>,
+    visited: &mut LookedThrough,
 ) -> bool {
     #[expect(
         clippy::iter_over_hash_type,
         reason = "answers whether any state qualifies"
     )]
     for state in ext_g_states.values() {
-        let state_resolved = match doc.resolve_object(state) {
-            Ok(o) => o,
-            Err(_) => continue,
+        let Some(state_resolved) = not_yet_seen(doc, state, Role::ExtGState, visited) else {
+            continue;
         };
         let Some(state_dict) = state_resolved.as_dict() else {
             continue;
@@ -537,10 +545,10 @@ pub(crate) fn state_signals_transparency(
 ) -> bool {
     for key in ["CA", "ca"] {
         if let Some(v_raw) = state_dict.get(key) {
-            let v = doc.resolve_object(v_raw).unwrap_or_else(|_| v_raw.clone());
-            let alpha = match v {
-                Object::Real(r) => r as f32,
-                Object::Integer(i) => i as f32,
+            let v = read(doc, v_raw);
+            let alpha = match &*v {
+                Object::Real(r) => *r as f32,
+                Object::Integer(i) => *i as f32,
                 _ => 1.0,
             };
             if alpha < 1.0 {
@@ -549,17 +557,13 @@ pub(crate) fn state_signals_transparency(
         }
     }
     if let Some(smask_raw) = state_dict.get("SMask") {
-        let smask = doc
-            .resolve_object(smask_raw)
-            .unwrap_or_else(|_| smask_raw.clone());
-        if !matches!(&smask, Object::Name(n) if n == "None") {
+        let smask = read(doc, smask_raw);
+        if !matches!(&*smask, Object::Name(n) if n == "None") {
             return true;
         }
     }
     if let Some(bm_raw) = state_dict.get("BM") {
-        let bm = doc
-            .resolve_object(bm_raw)
-            .unwrap_or_else(|_| bm_raw.clone());
+        let bm = read(doc, bm_raw);
         if bm_is_non_normal(&bm) {
             return true;
         }
@@ -588,8 +592,7 @@ pub(crate) fn page_declares_transparency_or_overprint(
     doc: &PdfDocument,
     resources: &Object,
 ) -> bool {
-    let mut visited: std::collections::HashSet<crate::object::ObjectRef> =
-        std::collections::HashSet::new();
+    let mut visited = LookedThrough::new();
     resources_declare_transparency_or_overprint(
         doc,
         resources,
@@ -605,27 +608,25 @@ pub(crate) fn page_declares_transparency_or_overprint(
 /// bare page then blends with nothing, as the page group is isolated, not
 /// with the paper. Patterns and annotation appearances are not walked.
 pub(crate) fn page_declares_blend_mode(doc: &PdfDocument, resources: &Object) -> bool {
-    let mut visited: std::collections::HashSet<crate::object::ObjectRef> =
-        std::collections::HashSet::new();
+    let mut visited = LookedThrough::new();
     resources_declare_transparency_or_overprint(doc, resources, &mut visited, 0, Signal::BlendMode)
 }
 
 fn ext_g_states_set_a_blend_mode(
     doc: &PdfDocument,
     ext_g_states: &HashMap<String, Object>,
+    visited: &mut LookedThrough,
 ) -> bool {
     #[expect(
         clippy::iter_over_hash_type,
         reason = "answers whether any state qualifies"
     )]
     for state in ext_g_states.values() {
-        let Ok(resolved) = doc.resolve_object(state) else {
+        let Some(resolved) = not_yet_seen(doc, state, Role::ExtGState, visited) else {
             continue;
         };
         if let Some(bm_raw) = resolved.as_dict().and_then(|d| d.get("BM")) {
-            let bm = doc
-                .resolve_object(bm_raw)
-                .unwrap_or_else(|_| bm_raw.clone());
+            let bm = read(doc, bm_raw);
             if bm_is_non_normal(&bm) {
                 return true;
             }
@@ -658,6 +659,38 @@ fn ext_g_states_set_a_blend_mode(
 /// nesting depth *was* a defect.
 const MAX_DETECTION_RECURSION: u32 = 32;
 
+/// What an object is looked through as.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Role {
+    Resources,
+    ExtGStates,
+    ExtGState,
+    XObjects,
+    XObject,
+}
+
+/// The objects a search has looked through: any number of names may lead to one.
+type LookedThrough = std::collections::HashSet<(Role, crate::object::ObjectRef)>;
+
+/// `object`, read without a copy, unless it was looked through as `role` before.
+fn not_yet_seen<'a>(
+    doc: &PdfDocument,
+    object: &'a Object,
+    role: Role,
+    visited: &mut LookedThrough,
+) -> Option<Resolved<'a>> {
+    let is_new = object
+        .as_reference()
+        .is_none_or(|r| visited.insert((role, r)));
+    is_new.then(|| doc.resolve_shared(object).ok()).flatten()
+}
+
+/// `object` without a copy, or the reference itself where it leads to none.
+fn read<'a>(doc: &PdfDocument, object: &'a Object) -> Resolved<'a> {
+    doc.resolve_shared(object)
+        .unwrap_or(Resolved::Borrowed(object))
+}
+
 /// Which declarations [`resources_declare_transparency_or_overprint`] looks for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Signal {
@@ -672,7 +705,7 @@ enum Signal {
 fn resources_declare_transparency_or_overprint(
     doc: &PdfDocument,
     resources: &Object,
-    visited: &mut std::collections::HashSet<crate::object::ObjectRef>,
+    visited: &mut LookedThrough,
     depth: u32,
     signal: Signal,
 ) -> bool {
@@ -685,16 +718,16 @@ fn resources_declare_transparency_or_overprint(
     };
 
     if let Some(ext_gs_obj) = res_dict.get("ExtGState") {
-        if let Ok(ext_gs_resolved) = doc.resolve_object(ext_gs_obj) {
+        if let Some(ext_gs_resolved) = not_yet_seen(doc, ext_gs_obj, Role::ExtGStates, visited) {
             if let Some(ext_g_states) = ext_gs_resolved.as_dict() {
                 let hit = match signal {
                     Signal::TransparencyOrOverprint => {
-                        ext_g_states_signal_transparency(doc, ext_g_states)
+                        ext_g_states_signal_transparency(doc, ext_g_states, visited)
                     },
                     Signal::Transparency => {
-                        ext_g_states_signal_transparency_only(doc, ext_g_states)
+                        ext_g_states_signal_transparency_only(doc, ext_g_states, visited)
                     },
-                    Signal::BlendMode => ext_g_states_set_a_blend_mode(doc, ext_g_states),
+                    Signal::BlendMode => ext_g_states_set_a_blend_mode(doc, ext_g_states, visited),
                 };
                 if hit {
                     return true;
@@ -704,28 +737,17 @@ fn resources_declare_transparency_or_overprint(
     }
 
     if let Some(xobj_obj) = res_dict.get("XObject") {
-        if let Ok(xobj_resolved) = doc.resolve_object(xobj_obj) {
+        if let Some(xobj_resolved) = not_yet_seen(doc, xobj_obj, Role::XObjects, visited) {
             if let Some(xobj_dict) = xobj_resolved.as_dict() {
                 #[expect(
                     clippy::iter_over_hash_type,
                     reason = "answers whether any XObject qualifies"
                 )]
                 for raw in xobj_dict.values() {
-                    // Skip XObjects we've already inspected at this
-                    // scope: indirect refs are deduplicated by
-                    // ObjectRef. Inline streams cannot self-reference,
-                    // so the visited set only meaningfully tracks
-                    // refs.
-                    if let Some(r) = raw.as_reference() {
-                        if !visited.insert(r) {
-                            continue;
-                        }
-                    }
-                    let resolved = match doc.resolve_object(raw) {
-                        Ok(o) => o,
-                        Err(_) => continue,
+                    let Some(resolved) = not_yet_seen(doc, raw, Role::XObject, visited) else {
+                        continue;
                     };
-                    let dict = match &resolved {
+                    let dict = match &*resolved {
                         Object::Stream { dict, .. } => Some(dict),
                         _ => None,
                     };
@@ -748,9 +770,11 @@ fn resources_declare_transparency_or_overprint(
                     // way the page-level ExtGState does. Recurse on
                     // the form's resources (or fall through to the
                     // parent's when /Resources is absent).
-                    let form_res = match dict.get("Resources").map(|r| doc.resolve_object(r)) {
-                        Some(Ok(o)) => o,
-                        _ => continue,
+                    let Some(form_res) = dict
+                        .get("Resources")
+                        .and_then(|r| not_yet_seen(doc, r, Role::Resources, visited))
+                    else {
+                        continue;
                     };
                     if resources_declare_transparency_or_overprint(
                         doc,
@@ -772,15 +796,15 @@ fn resources_declare_transparency_or_overprint(
 fn ext_g_states_signal_transparency(
     doc: &PdfDocument,
     ext_g_states: &HashMap<String, Object>,
+    visited: &mut LookedThrough,
 ) -> bool {
     #[expect(
         clippy::iter_over_hash_type,
         reason = "answers whether any state qualifies"
     )]
     for state in ext_g_states.values() {
-        let state_resolved = match doc.resolve_object(state) {
-            Ok(o) => o,
-            Err(_) => continue,
+        let Some(state_resolved) = not_yet_seen(doc, state, Role::ExtGState, visited) else {
+            continue;
         };
         let Some(state_dict) = state_resolved.as_dict() else {
             continue;
@@ -788,15 +812,15 @@ fn ext_g_states_signal_transparency(
         let op_true = state_dict
             .get("OP")
             .map(|o| {
-                let resolved = doc.resolve_object(o).unwrap_or_else(|_| o.clone());
-                matches!(resolved, Object::Boolean(true))
+                let resolved = read(doc, o);
+                matches!(&*resolved, Object::Boolean(true))
             })
             .unwrap_or(false);
         let op_lower_true = state_dict
             .get("op")
             .map(|o| {
-                let resolved = doc.resolve_object(o).unwrap_or_else(|_| o.clone());
-                matches!(resolved, Object::Boolean(true))
+                let resolved = read(doc, o);
+                matches!(&*resolved, Object::Boolean(true))
             })
             .unwrap_or(false);
         if op_true || op_lower_true {
@@ -804,10 +828,10 @@ fn ext_g_states_signal_transparency(
         }
         for key in ["CA", "ca"] {
             if let Some(v_raw) = state_dict.get(key) {
-                let v = doc.resolve_object(v_raw).unwrap_or_else(|_| v_raw.clone());
-                let alpha = match v {
-                    Object::Real(r) => r as f32,
-                    Object::Integer(i) => i as f32,
+                let v = read(doc, v_raw);
+                let alpha = match &*v {
+                    Object::Real(r) => *r as f32,
+                    Object::Integer(i) => *i as f32,
                     _ => 1.0,
                 };
                 if alpha < 1.0 {
@@ -816,10 +840,8 @@ fn ext_g_states_signal_transparency(
             }
         }
         if let Some(smask_raw) = state_dict.get("SMask") {
-            let smask = doc
-                .resolve_object(smask_raw)
-                .unwrap_or_else(|_| smask_raw.clone());
-            if !matches!(&smask, Object::Name(n) if n == "None") {
+            let smask = read(doc, smask_raw);
+            if !matches!(&*smask, Object::Name(n) if n == "None") {
                 return true;
             }
         }
@@ -831,9 +853,7 @@ fn ext_g_states_signal_transparency(
         // mode is non-/Normal. The raw `/BM` may itself be an indirect
         // ref to a name / array, so resolve before classifying.
         if let Some(bm_raw) = state_dict.get("BM") {
-            let bm = doc
-                .resolve_object(bm_raw)
-                .unwrap_or_else(|_| bm_raw.clone());
+            let bm = read(doc, bm_raw);
             if bm_is_non_normal(&bm) {
                 return true;
             }
@@ -1043,8 +1063,6 @@ pub(crate) fn extract_paint_spot_inks(
         Some(n) => n,
         None => return Vec::new(),
     };
-    let deref =
-        |obj: &Object| -> Object { doc.resolve_object(obj).unwrap_or_else(|_| obj.clone()) };
 
     match type_name {
         "Separation" => {
@@ -1052,7 +1070,7 @@ pub(crate) fn extract_paint_spot_inks(
                 return Vec::new();
             }
             let name_obj = match arr.get(1) {
-                Some(o) => deref(o),
+                Some(o) => read(doc, o),
                 None => return Vec::new(),
             };
             let Some(ink) = name_obj.as_name() else {
@@ -1061,7 +1079,7 @@ pub(crate) fn extract_paint_spot_inks(
             // /All and /None are surfaced verbatim; the call site
             // branches on them per §8.6.6.3 (paint every plate at the
             // tint, or skip every plate).
-            vec![(ink.to_string(), components[0])]
+            vec![(name_in_state(ink.to_string()), components[0])]
         },
         "Pattern" => {
             // ISO 32000-1 §8.7.3.1: a Pattern colour space may declare
@@ -1085,7 +1103,7 @@ pub(crate) fn extract_paint_spot_inks(
             // no underlying space (array length 1) takes the
             // `arr.get(1)` branch as None and returns empty.
             let underlying = match arr.get(1) {
-                Some(o) => deref(o),
+                Some(o) => read(doc, o),
                 None => return Vec::new(),
             };
             // Recurse into the underlying space. The components passed
@@ -1095,11 +1113,21 @@ pub(crate) fn extract_paint_spot_inks(
             // (e.g. /Pattern [/Separation /PMS185 /DeviceCMYK
             // <tint>]), the recursive call handles the /Separation
             // arm and surfaces (PMS185, components[0]).
+            //
+            // The underlying space is no Pattern space (§8.7.3.3): one that
+            // is, perhaps this one again, is not followed.
+            let is_pattern = underlying
+                .as_array()
+                .and_then(|space| space.first()?.as_name())
+                .is_some_and(|family| family == "Pattern");
+            if is_pattern {
+                return Vec::new();
+            }
             extract_paint_spot_inks(&underlying, components, doc)
         },
         "DeviceN" => {
             let names_obj = match arr.get(1) {
-                Some(o) => deref(o),
+                Some(o) => read(doc, o),
                 None => return Vec::new(),
             };
             let Some(names) = names_obj.as_array() else {
@@ -1122,10 +1150,11 @@ pub(crate) fn extract_paint_spot_inks(
             // and falls through). HONEST_GAP_DEVICEN_PROCESS_MISMATCHED
             // _NAMES documents the open question.
             let process_names: std::collections::HashSet<String> =
-                process_names_if_valid_prefix(arr, names, &deref);
+                process_names_if_valid_prefix(arr, names, doc);
 
-            let mut out = Vec::with_capacity(names.len());
-            for (i, ink_obj) in names.iter().enumerate() {
+            let mut out = Vec::new();
+            let names = names.iter().take(MAX_COLOUR_COMPONENTS);
+            for (i, ink_obj) in names.enumerate() {
                 let Some(ink) = ink_obj.as_name() else {
                     continue;
                 };
@@ -1139,7 +1168,7 @@ pub(crate) fn extract_paint_spot_inks(
                 // If components vector is short the source is malformed
                 // — pin tint 0 (no ink) for the missing position.
                 let tint = components.get(i).copied().unwrap_or(0.0);
-                out.push((ink.to_string(), tint));
+                out.push((name_in_state(ink.to_string()), tint));
             }
             out
         },
@@ -1158,36 +1187,42 @@ pub(crate) fn extract_paint_spot_inks(
 fn process_names_if_valid_prefix(
     cs_arr: &[Object],
     names: &[Object],
-    deref: &impl Fn(&Object) -> Object,
+    doc: &PdfDocument,
 ) -> std::collections::HashSet<String> {
     let proc_components = cs_arr
         .get(4)
-        .map(deref)
-        .as_ref()
+        .map(|o| read(doc, o))
+        .as_deref()
         .and_then(Object::as_dict)
         .and_then(|attrs| attrs.get("Process"))
-        .map(deref)
-        .as_ref()
+        .map(|o| read(doc, o))
+        .as_deref()
         .and_then(Object::as_dict)
         .and_then(|proc_dict| proc_dict.get("Components"))
-        .map(deref)
-        .as_ref()
+        .map(|o| read(doc, o))
+        .as_deref()
         .and_then(Object::as_array)
         .map(|comps| {
             comps
                 .iter()
                 .filter_map(|o| o.as_name().map(str::to_string))
+                // One more than a colour has is no prefix of its names.
+                .take(MAX_COLOUR_COMPONENTS + 1)
                 .collect::<Vec<String>>()
         })
         .unwrap_or_default();
-    if proc_components.is_empty() {
+    if proc_components.is_empty() || proc_components.len() > MAX_COLOUR_COMPONENTS {
         return std::collections::HashSet::new();
     }
-    let names_set: std::collections::HashSet<String> = names
+    let names_set: std::collections::HashSet<&str> = names
         .iter()
-        .filter_map(|o| o.as_name().map(str::to_string))
+        .take(MAX_COLOUR_COMPONENTS)
+        .filter_map(Object::as_name)
         .collect();
-    if proc_components.iter().all(|c| names_set.contains(c)) {
+    if proc_components
+        .iter()
+        .all(|c| names_set.contains(c.as_str()))
+    {
         proc_components.into_iter().collect()
     } else {
         // Malformed /Process /Components: at least one name absent
@@ -1258,17 +1293,16 @@ pub(crate) fn extract_process_paint_cmyk(
     if arr.first().and_then(Object::as_name)? != "DeviceN" {
         return None;
     }
-    let deref =
-        |obj: &Object| -> Object { doc.resolve_object(obj).unwrap_or_else(|_| obj.clone()) };
 
     // Parent /Names array — every colorant name appears here in source
     // declaration order. The source tints (`components`) index into
     // this array.
-    let names_obj = deref(arr.get(1)?);
+    let names_obj = read(doc, arr.get(1)?);
     let names = names_obj.as_array()?;
     let name_index = |target: &str| -> Option<usize> {
         names
             .iter()
+            .take(MAX_COLOUR_COMPONENTS)
             .enumerate()
             .find_map(|(i, o)| match o.as_name() {
                 Some(n) if n == target => Some(i),
@@ -1277,13 +1311,17 @@ pub(crate) fn extract_process_paint_cmyk(
     };
 
     // /Attributes /Process sub-dictionary.
-    let attrs_obj = deref(arr.get(4)?);
+    let attrs_obj = read(doc, arr.get(4)?);
     let attrs = attrs_obj.as_dict()?;
-    let process_obj = deref(attrs.get("Process")?);
+    let process_obj = read(doc, attrs.get("Process")?);
     let process = process_obj.as_dict()?;
-    let cs_obj = deref(process.get("ColorSpace")?);
-    let proc_components_obj = deref(process.get("Components")?);
+    let cs_obj = read(doc, process.get("ColorSpace")?);
+    let proc_components_obj = read(doc, process.get("Components")?);
     let proc_components = proc_components_obj.as_array()?;
+    if proc_components.len() > MAX_COLOUR_COMPONENTS {
+        // No prefix of the names of a colour: as with a name that is not one of them.
+        return None;
+    }
 
     // Pull the source tint corresponding to each /Process /Components
     // entry by looking the name up in the parent /Names array.
@@ -1390,8 +1428,8 @@ pub(crate) fn extract_process_paint_cmyk(
         if cs_arr.first().and_then(Object::as_name) == Some("ICCBased") {
             let n_components = cs_arr
                 .get(1)
-                .map(deref)
-                .as_ref()
+                .map(|o| read(doc, o))
+                .as_deref()
                 .and_then(Object::as_dict)
                 .and_then(|d| d.get("N"))
                 .and_then(Object::as_integer)
@@ -1521,8 +1559,13 @@ fn try_retarget_cmyk_via_embedded_profile(
         .and_then(Object::as_integer)
         .filter(|n| *n == 4)
         .map(|n| n as u8)?;
-    let bytes = resolved_stream.decode_stream_data().ok()?;
-    let src_profile = std::sync::Arc::new(crate::color::IccProfile::parse(bytes, declared_n)?);
+    let src_profile = match stream_obj.as_reference() {
+        Some(stream) => doc.icc_profile(stream)?,
+        None => {
+            let bytes = doc.stream_data_at(stream_obj).ok()?;
+            std::sync::Arc::new(crate::color::IccProfile::parse(bytes, declared_n)?)
+        },
+    };
 
     // Identity retarget — both profiles are byte-identical, so any
     // transform we built would round-trip the input through Lab and
@@ -1628,9 +1671,6 @@ pub(crate) fn initial_colour_for_space(
     rendering_intent: crate::color::RenderingIntent,
     retarget_cache: Option<&crate::rendering::resolution::context::IccTransformCache>,
 ) -> InitialColour {
-    let deref =
-        |obj: &Object| -> Object { doc.resolve_object(obj).unwrap_or_else(|_| obj.clone()) };
-
     // Device-family direct names (no array form).
     match space_name {
         "DeviceGray" | "G" | "CalGray" => {
@@ -1705,8 +1745,8 @@ pub(crate) fn initial_colour_for_space(
             // from a forty-byte dictionary.
             let n = arr
                 .get(1)
-                .map(deref)
-                .as_ref()
+                .map(|o| read(doc, o))
+                .as_deref()
                 .and_then(Object::as_dict)
                 .and_then(|d| d.get("N"))
                 .and_then(Object::as_integer)
@@ -1747,14 +1787,14 @@ pub(crate) fn initial_colour_for_space(
         },
         "Separation" => {
             // §8.6.8 + §8.6.6.4: initial tint 1.0 for the colorant.
-            let name_obj = arr.get(1).map(deref);
+            let name_obj = arr.get(1).map(|o| read(doc, o));
             let ink = name_obj
-                .as_ref()
+                .as_deref()
                 .and_then(Object::as_name)
                 .map(str::to_string)
                 .unwrap_or_default();
             let spot_inks = if !ink.is_empty() && ink != "All" && ink != "None" {
-                vec![(ink, 1.0)]
+                vec![(name_in_state(ink), 1.0)]
             } else {
                 // /All and /None branch in §8.6.6.3; both are handled
                 // at paint time, not via spot identity.
@@ -1768,14 +1808,15 @@ pub(crate) fn initial_colour_for_space(
             }
         },
         "DeviceN" => {
-            let names_obj = arr.get(1).map(deref);
+            let names_obj = arr.get(1).map(|o| read(doc, o));
             let names = names_obj
-                .as_ref()
+                .as_deref()
                 .and_then(Object::as_array)
                 .map(|names| {
                     names
                         .iter()
                         .filter_map(|o| o.as_name().map(str::to_string))
+                        .take(MAX_COLOUR_COMPONENTS)
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -1783,20 +1824,21 @@ pub(crate) fn initial_colour_for_space(
             // paint-time extractor does.
             let process_names: std::collections::HashSet<String> = arr
                 .get(4)
-                .map(deref)
-                .as_ref()
+                .map(|o| read(doc, o))
+                .as_deref()
                 .and_then(Object::as_dict)
                 .and_then(|attrs| attrs.get("Process"))
-                .map(deref)
-                .as_ref()
+                .map(|o| read(doc, o))
+                .as_deref()
                 .and_then(Object::as_dict)
                 .and_then(|proc_dict| proc_dict.get("Components"))
-                .map(deref)
-                .as_ref()
+                .map(|o| read(doc, o))
+                .as_deref()
                 .and_then(Object::as_array)
                 .map(|comps| {
                     comps
                         .iter()
+                        .take(MAX_COLOUR_COMPONENTS)
                         .filter_map(|o| o.as_name().map(str::to_string))
                         .collect()
                 })
@@ -1805,7 +1847,7 @@ pub(crate) fn initial_colour_for_space(
                 .iter()
                 .filter(|n| n.as_str() != "All" && n.as_str() != "None")
                 .filter(|n| !process_names.contains(*n))
-                .map(|n| (n.clone(), 1.0_f32))
+                .map(|n| (name_in_state(n.clone()), 1.0_f32))
                 .collect();
             // §8.6.8: initial tint is 1.0 for every colorant.
             let components = vec![1.0_f32; names.len().max(1)];

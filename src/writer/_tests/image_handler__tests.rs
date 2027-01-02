@@ -166,3 +166,17 @@ fn test_from_png_grayscale_filter_bytes() {
     assert_eq!(raw[0], 0x00, "filter byte must be None");
     assert_eq!(&raw[1..], &[100, 200], "gray pixel values");
 }
+
+/// A header cut off anywhere is refused, also just before its last byte, the
+/// number of components.
+#[test]
+fn test_a_jpeg_cut_off_in_its_frame_header_is_refused() {
+    let header = [
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x03, 0x01,
+    ];
+    assert_eq!(parse_jpeg_header(&header).expect("whole"), (3, 2, ColorSpace::DeviceGray));
+    for end in 0..header.len() {
+        let refused = parse_jpeg_header(&header[..end]);
+        assert!(matches!(refused, Err(ImageError::InvalidData(_))), "{end}: {refused:?}");
+    }
+}

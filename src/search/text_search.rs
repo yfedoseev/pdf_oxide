@@ -26,7 +26,9 @@ pub struct SearchResult {
     /// the origin of the run's first matched glyph to the end of its last
     /// matched glyph's advance (ISO 32000-1:2008 §9.4.4), across the run
     /// box's vertical extent (its `y` and `height`). Every box lies on one
-    /// line, so a match that crosses lines has a box on each.
+    /// line, so a match that crosses lines has a box on each. A run whose
+    /// text was replaced (`/ActualText`, §14.9.4) has a box for each place
+    /// its glyphs are drawn at, as they may be on several lines.
     pub span_boxes: Vec<Rect>,
     /// Whether every box was measured from the matched glyphs' recorded
     /// positions. `false` when a run the match touches has none recorded for
@@ -161,15 +163,74 @@ fn glyph_extents(span: &TextSpan) -> Option<Vec<(f32, f32)>> {
     {
         return None;
     }
-    let extents: Vec<(f32, f32)> = span
-        .recorded_glyph_advances()?
-        .into_iter()
-        .map(|(x, w)| (x.min(x + w), x.max(x + w)))
-        .collect();
+    let advances = span.recorded_advances_past_the_pen()?;
+    let extent = |&(x, w): &(f32, f32)| (x.min(x + w), x.max(x + w));
+    let mut extents: Vec<(f32, f32)> = advances.iter().map(extent).collect();
+    // The advance of a glyph the pen went back over leads to where the pen was left, and
+    // its box to where its mark ends.
+    if !span.past_pen.is_empty() {
+        let origins: Vec<f32> = advances.iter().map(|advance| advance.0).collect();
+        for (of, glyph) in span.past_pen_of(&origins) {
+            if (origins[of] - glyph.x).abs() <= TextSpan::IN_PLACE {
+                extents[of] = extent(&(glyph.x, glyph.width));
+            }
+        }
+    }
     extents
         .iter()
         .all(|&(l, r)| l.is_finite() && r.is_finite())
         .then_some(extents)
+}
+
+/// The glyphs of a span: where the character of each starts in the span's text, and its
+/// edges on the page.
+struct SpanGlyphs {
+    starts: Vec<usize>,
+    extents: Vec<(f32, f32)>,
+}
+
+/// What was measured for the matches of a page so far, by the number of the span.
+struct Measures {
+    glyphs: std::collections::HashMap<usize, Option<SpanGlyphs>>,
+    /// The one box around all of a span's other places.
+    around: std::collections::HashMap<usize, Rect>,
+    /// How many more boxes are listed one by one.
+    boxes_left: usize,
+}
+
+/// More boxes than the matches of a page have: every match in a replacement text has all
+/// those of the glyphs the text stands for.
+const MAX_LISTED_BOXES: usize = 1 << 20;
+
+impl Measures {
+    fn new() -> Self {
+        Self {
+            glyphs: std::collections::HashMap::new(),
+            around: std::collections::HashMap::new(),
+            boxes_left: MAX_LISTED_BOXES,
+        }
+    }
+
+    /// `others`, the other places of the span, or one box around them once too many are
+    /// listed.
+    fn boxes_to_list<'a>(&'a mut self, span: usize, others: &'a [Rect]) -> &'a [Rect] {
+        let Some((first, rest)) = others.split_first() else {
+            return others;
+        };
+        if let Some(left) = self.boxes_left.checked_sub(others.len()) {
+            self.boxes_left = left;
+            return others;
+        }
+        crate::extractors::warnings::report_content_skipped(format!(
+            "the matches on a page have more than {MAX_LISTED_BOXES} boxes in replacement \
+             texts; the further ones have one box around those of a text"
+        ));
+        let around = self.around.entry(span).or_insert_with(|| {
+            let rest = rest.iter().map(Rect::in_order);
+            rest.fold(first.in_order(), |around, bbox| around.union(&bbox))
+        });
+        std::slice::from_ref(around)
+    }
 }
 
 /// Text searcher for PDF documents.
@@ -234,9 +295,9 @@ impl TextSearcher {
         // The spans the index was built from, read once a match needs its
         // glyph positions.
         let mut spans: Option<std::sync::Arc<Vec<TextSpan>>> = None;
-        // Each span's glyph extents, measured once however many matches it
-        // holds.
-        let mut extents = std::collections::HashMap::new();
+        let mut measures = Measures::new();
+        // Where the glyphs of a replacement text are besides its span's box, by span.
+        let mut elsewhere: Option<Vec<Vec<Rect>>> = None;
 
         for mat in regex.find_iter(&index.full_text) {
             let start = mat.start();
@@ -248,8 +309,12 @@ impl TextSearcher {
                 Some(spans) => spans,
                 None => spans.insert(doc.page_spans(page)?),
             };
+            let elsewhere = match &elsewhere {
+                Some(elsewhere) => elsewhere,
+                None => elsewhere.insert(Self::boxes_elsewhere(doc, page, spans)?),
+            };
             let (bbox, span_boxes, bbox_from_glyphs) =
-                Self::compute_match_bbox_with(start, end, &index, spans, &mut extents);
+                Self::compute_match_bbox_with(start, end, &index, spans, elsewhere, &mut measures);
 
             results.push(SearchResult {
                 page,
@@ -268,6 +333,37 @@ impl TextSearcher {
         }
 
         Ok(results)
+    }
+
+    /// For each of the spans of a page, where the glyphs its replacement text stands for
+    /// (`/ActualText`, §14.9.4) are besides its box, and its own glyphs the pen went back
+    /// over (§9.4.3); empty where no span has either.
+    fn boxes_elsewhere(
+        doc: &PdfDocument,
+        page: usize,
+        spans: &[TextSpan],
+    ) -> Result<Vec<Vec<Rect>>> {
+        if !spans.iter().any(|span| span.replacement_text) {
+            if spans.iter().all(|span| span.past_pen.is_empty()) {
+                return Ok(Vec::new());
+            }
+            return Ok(spans.iter().map(TextSpan::boxes_past_the_end).collect());
+        }
+        let (llx, lly, urx, ury) = doc.get_page_media_box(page).unwrap_or_default();
+        let media_box = Rect::new(llx, lly, urx - llx, ury - lly);
+        let runs = crate::editor::SourceRun::of_page(doc, page, spans, media_box)?;
+        if runs.iter().any(|run| run.is_unsure()) {
+            use crate::extractors::warnings::{Warning, WarningCategory};
+            doc.push_structured_warning_once(Warning {
+                category: WarningCategory::Layout,
+                page: Some(page),
+                message: "the places of all glyphs that a replacement text stands for are not \
+                          known; the boxes of a match in it may miss some of them"
+                    .to_string(),
+                spec_section: Some("14.9.4"),
+            });
+        }
+        Ok(runs.iter().map(|run| run.boxes_elsewhere()).collect())
     }
 
     /// Build regex from pattern and options.
@@ -332,42 +428,50 @@ impl TextSearcher {
             match_end,
             index,
             spans,
-            &mut std::collections::HashMap::new(),
+            &[],
+            &mut Measures::new(),
         )
     }
 
-    /// [`Self::compute_match_bbox`], keeping each span's glyph extents in
-    /// `extents` (by the span's place in the index) for the page's later
-    /// matches.
+    /// [`Self::compute_match_bbox`], keeping what is measured in `measures`
+    /// for the page's later matches.
     fn compute_match_bbox_with(
         match_start: usize,
         match_end: usize,
         index: &SearchPageIndex,
         spans: &[TextSpan],
-        extents: &mut std::collections::HashMap<usize, Option<Vec<(f32, f32)>>>,
+        elsewhere: &[Vec<Rect>],
+        measures: &mut Measures,
     ) -> (Rect, Vec<Rect>, bool) {
         let mut matched_boxes = Vec::new();
         let mut combined_bbox: Option<Rect> = None;
         let mut from_glyphs = true;
 
-        for &(span_start, span_end, span_idx) in &index.span_positions {
-            if span_start >= match_end || span_end <= match_start {
-                continue;
+        // The spans are in the order of the text: a match is in those that follow
+        // one another from the first that ends after its start.
+        let first = index
+            .span_positions
+            .partition_point(|&(_, span_end, _)| span_end <= match_start);
+        for &(span_start, span_end, span_idx) in &index.span_positions[first..] {
+            crate::work::add(crate::work::Work::SpansSearched, 1);
+            if span_start >= match_end {
+                break;
             }
             let span_box = index.span_boxes[span_idx];
             let text = &index.full_text[span_start..span_end];
             let lo = match_start.max(span_start) - span_start;
             let hi = match_end.min(span_end) - span_start;
-            let glyphs = extents.entry(span_idx).or_insert_with(|| {
-                spans
-                    .get(span_idx)
-                    .filter(|s| s.text == text && s.bbox == span_box)
-                    .and_then(glyph_extents)
+            let glyphs = measures.glyphs.entry(span_idx).or_insert_with(|| {
+                let span = spans.get(span_idx)?;
+                let is_indexed = span.text == text && span.bbox == span_box;
+                let extents = is_indexed.then(|| glyph_extents(span))??;
+                let starts = text.char_indices().map(|(start, _)| start).collect();
+                Some(SpanGlyphs { starts, extents })
             });
-            let measured = glyphs.as_deref().and_then(|glyphs| {
-                let first = text[..lo].chars().count();
-                let last = first + text[lo..hi].chars().count();
-                let matched = glyphs.get(first..last).filter(|g| !g.is_empty())?;
+            let measured = glyphs.as_ref().and_then(|glyphs| {
+                let count_before = |at: usize| glyphs.starts.partition_point(|start| *start < at);
+                let matched = glyphs.extents.get(count_before(lo)..count_before(hi));
+                let matched = matched.filter(|g| !g.is_empty())?;
                 let left = matched.iter().map(|g| g.0).fold(f32::INFINITY, f32::min);
                 let right = matched
                     .iter()
@@ -379,11 +483,20 @@ impl TextSearcher {
                 from_glyphs = false;
                 span_box
             });
-            matched_boxes.push(bbox);
-            combined_bbox = Some(match combined_bbox {
-                Some(combined) => combined.union(&bbox),
-                None => bbox,
-            });
+            // What was measured has the glyphs past the pen already.
+            let others = elsewhere
+                .get(span_idx)
+                .filter(|_| measured.is_none())
+                .map_or(&[] as &[Rect], Vec::as_slice);
+            let others = measures.boxes_to_list(span_idx, others);
+            for bbox in std::iter::once(&bbox).chain(others) {
+                let bbox = bbox.in_order();
+                matched_boxes.push(bbox);
+                combined_bbox = Some(match combined_bbox {
+                    Some(combined) => combined.union(&bbox),
+                    None => bbox,
+                });
+            }
         }
 
         let from_glyphs = from_glyphs && !matched_boxes.is_empty();

@@ -16,7 +16,7 @@
 use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
 use crate::parser::parse_object;
-use crate::xref::{CrossRefTable, XRefEntry};
+use crate::xref::{CrossRefTable, XRefEntry, XRefEntryType};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::sync::LazyLock;
@@ -257,6 +257,9 @@ pub fn reconstruct_xref<R: Read + Seek>(
     let mut xref_types: Vec<u64> = Vec::new();
     let (mut obj_resume, mut trailer_resume, mut xref_type_resume) = (0u64, 0u64, 0u64);
 
+    // The last object of the file, and the entry its number had before it.
+    let mut last_object: Option<(u32, u64, Option<XRefEntry>)> = None;
+
     let mut at = 0u64;
     while at < len {
         let window = read_bytes_at(reader, at, SCAN_STEP + SCAN_OVERLAP)?;
@@ -392,6 +395,7 @@ pub fn reconstruct_xref<R: Read + Seek>(
 
             // Add to xref table
             let entry = XRefEntry::uncompressed(offset, gen_num);
+            last_object = Some((obj_num, obj_resume, xref.get(obj_num).cloned()));
             xref.add_entry(obj_num, entry);
             objects_found += 1;
         }
@@ -422,6 +426,19 @@ pub fn reconstruct_xref<R: Read + Seek>(
         at += SCAN_STEP as u64;
     }
 
+    // An update that was being written when the file broke off ends in a part of an
+    // object, which takes nothing from the whole one before it (§7.5.6).
+    if let Some((number, start, Some(before))) = last_object {
+        if is_cut_off(reader, start, len)? {
+            log::warn!(
+                "Object {number} is cut off by the end of the file; its definition at offset {} \
+                 is used",
+                before.offset
+            );
+            xref.add_entry(number, before);
+        }
+    }
+
     log::info!("Reconstructed xref with {} objects", objects_found);
 
     if objects_found == 0 {
@@ -435,9 +452,44 @@ pub fn reconstruct_xref<R: Read + Seek>(
         xref_types: &xref_types,
         len,
     };
-    let (trailer, synthetic) = find_trailer(reader, &xref, &found)?;
+    let (trailer, synthetic) = find_trailer(reader, &mut xref, &found)?;
 
     Ok((xref, trailer, synthetic))
+}
+
+/// Whether the file, of `len` bytes, ends within the object whose value starts at `start`:
+/// the value has no end, or it may go on after the last byte of the file.
+fn is_cut_off<R: Read + Seek>(reader: &mut R, start: u64, len: u64) -> Result<bool> {
+    let tail_start = start.max(len.saturating_sub(SCAN_OVERLAP as u64));
+    let tail = read_bytes_at(reader, tail_start, SCAN_OVERLAP)?;
+    if memchr::memmem::find(&tail, b"endobj").is_some() {
+        return Ok(false);
+    }
+    let body = read_bytes_at(reader, start, usize::try_from(len - start).unwrap_or(usize::MAX))?;
+    Ok(match parse_object(&body) {
+        Ok((rest, _)) if !rest.trim_ascii().is_empty() => false,
+        Ok(_) => !is_closed(body),
+        Err(_) => true,
+    })
+}
+
+/// Whether the value that `body` is has an end of its own, as a number or a name has not.
+fn is_closed(mut body: Vec<u8>) -> bool {
+    body.truncate(body.trim_ascii_end().len());
+    let is_stream = body.ends_with(b"endstream");
+    if !is_stream && !matches!(body.last(), Some(b'>' | b']' | b')')) {
+        return false;
+    }
+    // One that is open takes in what comes next.
+    body.extend_from_slice(b" null");
+    match parse_object(&body) {
+        // The dictionary of a stream whose data was not written is no value yet.
+        Ok((rest, Object::Dictionary(entries))) => {
+            rest.trim_ascii() == b"null" && !entries.contains_key("Length")
+        },
+        Ok((rest, _)) => rest.trim_ascii() == b"null",
+        Err(_) => false,
+    }
 }
 
 /// What the reconstruction scan found besides objects, for the trailer
@@ -457,7 +509,7 @@ struct FoundInScan<'a> {
 /// trailer by finding the catalog object.
 fn find_trailer<R: Read + Seek>(
     reader: &mut R,
-    xref: &CrossRefTable,
+    xref: &mut CrossRefTable,
     found: &FoundInScan<'_>,
 ) -> Result<(Object, Vec<(ObjectRef, Object)>)> {
     log::debug!("Searching for trailer dictionary...");
@@ -570,7 +622,7 @@ fn find_trailer<R: Read + Seek>(
 /// /Root-less parsed trailer so encrypted documents remain decryptable.
 fn reconstruct_minimal_trailer<R: Read + Seek>(
     reader: &mut R,
-    xref: &CrossRefTable,
+    xref: &mut CrossRefTable,
     salvaged: &HashMap<String, Object>,
 ) -> Result<(Object, Vec<(ObjectRef, Object)>)> {
     log::debug!("Scanning objects to find catalog...");
@@ -682,7 +734,7 @@ fn reconstruct_minimal_trailer<R: Read + Seek>(
 /// survived - there is genuinely nothing to show.
 fn synthesize_catalog_from_pages<R: Read + Seek>(
     reader: &mut R,
-    xref: &CrossRefTable,
+    xref: &mut CrossRefTable,
 ) -> Result<(ObjectRef, Vec<(ObjectRef, Object)>)> {
     // Free object numbers for the objects we invent: above every surviving one.
     //
@@ -761,13 +813,29 @@ fn synthesize_catalog_from_pages<R: Read + Seek>(
     // Case 2: no uncompressed page survived. Before giving up, look inside any
     // surviving object streams (/Type /ObjStm): PDF 1.5+ files routinely pack the
     // Catalog, page-tree nodes and page dictionaries into ObjStms, which the
-    // offset scan above cannot see (it only finds `N G obj` markers). The objects
-    // parsed out carry their real numbers, so injecting them lets their refs -
-    // including /Contents streams, which live UNCOMPRESSED in the rebuilt xref -
+    // offset scan above cannot see (it only finds `N G obj` markers). Each object
+    // has its real number there, so an entry for it lets the refs - including
+    // those to /Contents streams, which live UNCOMPRESSED in the rebuilt xref -
     // resolve normally.
     if page_objs.is_empty() {
-        if let Some(result) = recover_from_objstms(reader, xref, catalog_num) {
-            return Ok(result);
+        if let Some(found) = recover_from_objstms(reader, xref, catalog_num) {
+            // An object that stands after the stream was written by an update, and is
+            // the newer one of its number (§7.5.6).
+            let place = |xref: &CrossRefTable, id: u32| {
+                xref.get(id)
+                    .filter(|entry| entry.in_use && entry.entry_type == XRefEntryType::Uncompressed)
+                    .map(|entry| entry.offset)
+            };
+            for (member, stream) in found.packed {
+                if place(xref, member) > place(xref, stream) {
+                    continue;
+                }
+                xref.add_entry(
+                    member,
+                    XRefEntry::compressed(u64::from(stream), XRefEntry::NO_INDEX),
+                );
+            }
+            return Ok((found.root, found.synthetic));
         }
         return Err(Error::InvalidPdf(
             "Could not find catalog or any page in reconstructed xref".to_string(),
@@ -894,10 +962,21 @@ fn catalog_dict(pages: ObjectRef) -> Object {
     Object::Dictionary(d)
 }
 
+/// What the object streams of a damaged file hold.
+struct PackedObjects {
+    root: ObjectRef,
+    /// The objects made up for the root, which the file does not have.
+    synthetic: Vec<(ObjectRef, Object)>,
+    /// Each object found, by its number, and the stream that holds it. They are not
+    /// kept: a few kilobytes may hold gigabytes of them, and each is read from its
+    /// stream when it is asked for, as in a file whose table is whole.
+    packed: Vec<(u32, u32)>,
+}
+
 /// Recover pages packed inside object streams when no uncompressed page survived.
 ///
-/// Decompresses every surviving `/Type /ObjStm` and injects ALL objects it
-/// contains (at their real numbers) so their cross-references resolve, then
+/// Decompresses every surviving `/Type /ObjStm` and names ALL objects it
+/// contains (by their real numbers) so their cross-references resolve, then
 /// anchors a Root: a real Catalog if one was packed in, otherwise a synthesized
 /// Catalog over the ObjStm's own `/Pages` root or a flat `/Pages` of the packed
 /// page dictionaries. `None` when no ObjStm yields a page.
@@ -905,10 +984,11 @@ fn recover_from_objstms<R: Read + Seek>(
     reader: &mut R,
     xref: &CrossRefTable,
     catalog_num: u32,
-) -> Option<(ObjectRef, Vec<(ObjectRef, Object)>)> {
+) -> Option<PackedObjects> {
     const MAX_SCAN: usize = 4096;
     let mut reads = ObjectReads::new(reader, xref);
-    let mut injected: Vec<(ObjectRef, Object)> = Vec::new();
+    let mut packed: Vec<(u32, u32)> = Vec::new();
+    let mut synthetic: Vec<(ObjectRef, Object)> = Vec::new();
     let mut catalog: Option<u32> = None;
     let mut pages_root: Option<u32> = None;
     let mut pages_any: Option<u32> = None;
@@ -943,7 +1023,7 @@ fn recover_from_objstms<R: Read + Seek>(
     }
     // §7.5.7 Table 16: a stream naming another with /Extends follows it in
     // their collection. Read bases before their extensions, so an object
-    // number defined in both is the extension's (the objects are injected in
+    // number defined in both is the extension's (the objects are listed in
     // order and a later one replaces an earlier). Each stream's depth along
     // its /Extends chain is found once, memoised, and bounded so a cycle ends.
     let mut depth: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
@@ -972,6 +1052,7 @@ fn recover_from_objstms<R: Read + Seek>(
         depth.entry(num).or_insert(base_depth);
     }
     containers.sort_by_key(|num| (depth.get(num).copied().unwrap_or(0), *num));
+    let streams: std::collections::HashSet<u32> = containers.iter().copied().collect();
     for obj_num in containers {
         let Some(entry) = xref.get(obj_num) else {
             continue;
@@ -979,6 +1060,20 @@ fn recover_from_objstms<R: Read + Seek>(
         let Ok(container) = load_object_within(reader, entry.offset, &mut reads) else {
             continue;
         };
+        let container = crate::objstm::with_numbers_in_place(&container, |number| {
+            let entry = xref.get(number.id).filter(|entry| {
+                entry.in_use && entry.entry_type == crate::xref::XRefEntryType::Uncompressed
+            })?;
+            let number = load_object_within(reader, entry.offset, &mut reads).ok()?;
+            number.as_integer()
+        });
+        let container = crate::object::with_filters_in_place(&container, &mut |at| {
+            let entry = xref.get(at.id).filter(|entry| {
+                entry.in_use && entry.entry_type == crate::xref::XRefEntryType::Uncompressed
+            })?;
+            let object = load_object_within(reader, entry.offset, &mut reads).ok()?;
+            Some(std::sync::Arc::new(object))
+        });
         let Ok(contained) = crate::objstm::parse_object_stream(&container) else {
             continue;
         };
@@ -1008,33 +1103,46 @@ fn recover_from_objstms<R: Read + Seek>(
                 Some("Page") => page_objs.push(num),
                 _ => {},
             }
-            injected.push((ObjectRef::new(num, 0), obj));
+            // A stream stands for itself, whatever one says it holds (§7.5.7: no
+            // stream is packed in another).
+            if !streams.contains(&num) {
+                packed.push((num, obj_num));
+            }
         }
     }
 
     // A real Catalog was packed in - use it directly.
     if let Some(cat) = catalog {
         log::info!("Recovery: Catalog {cat} recovered from an object stream");
-        return Some((ObjectRef::new(cat, 0), injected));
+        return Some(PackedObjects {
+            root: ObjectRef::new(cat, 0),
+            synthetic,
+            packed,
+        });
     }
 
-    // Free object numbers for anything we synthesize must clear EVERY injected
+    // Free object numbers for anything we synthesize must clear EVERY packed
     // number too, not just the uncompressed max (compressed objects can outrank
     // it), or a synthetic Catalog could shadow a real recovered object.
-    // Same hazard as `catalog_num` above: an injected object numbered at the
+    // Same hazard as `catalog_num` above: a packed object numbered at the
     // top of the range must not wrap when we reach past it. Saturating is the
     // right disposition here — this helper returns Option and its caller
     // simply declines to synthesize, rather than failing the whole recovery.
-    let free_base = injected
+    let free_base = packed
         .iter()
-        .map(|(r, _)| r.id)
+        .map(|&(num, _)| num)
         .max()
         .map_or(catalog_num, |m| m.max(catalog_num.saturating_sub(1)).saturating_add(1));
 
     // Else anchor a synthesized Catalog on the best page tree we found.
     if let Some(root) = pages_root.or(pages_any) {
-        injected.push((ObjectRef::new(free_base, 0), catalog_dict(ObjectRef::new(root, 0))));
-        return Some((ObjectRef::new(free_base, 0), injected));
+        let catalog = ObjectRef::new(free_base, 0);
+        synthetic.push((catalog, catalog_dict(ObjectRef::new(root, 0))));
+        return Some(PackedObjects {
+            root: catalog,
+            synthetic,
+            packed,
+        });
     }
     if page_objs.is_empty() {
         return None;
@@ -1063,9 +1171,14 @@ fn recover_from_objstms<R: Read + Seek>(
             Object::Integer(792),
         ]),
     );
-    injected.push((ObjectRef::new(pages_num, 0), Object::Dictionary(pages)));
-    injected.push((ObjectRef::new(synth_catalog, 0), catalog_dict(ObjectRef::new(pages_num, 0))));
-    Some((ObjectRef::new(synth_catalog, 0), injected))
+    let root = ObjectRef::new(synth_catalog, 0);
+    synthetic.push((ObjectRef::new(pages_num, 0), Object::Dictionary(pages)));
+    synthetic.push((root, catalog_dict(ObjectRef::new(pages_num, 0))));
+    Some(PackedObjects {
+        root,
+        synthetic,
+        packed,
+    })
 }
 
 /// Load an object at a specific byte offset.
@@ -1147,6 +1260,8 @@ fn read_object_until<R: Read + Seek>(
     let length = end.map_or(u64::MAX, |end| end.saturating_sub(offset));
     let mut buf_reader = BufReader::new(reader.take(length));
     let mut content = Vec::new();
+    let mut object_end = crate::object_end::ObjectEnd::new();
+    let mut found = None;
 
     // Read up to 1MB or until we find endobj
     // This is a conservative limit to avoid memory issues
@@ -1157,27 +1272,31 @@ fn read_object_until<R: Read + Seek>(
         match buf_reader.read_until(b'\n', &mut line) {
             Ok(0) => break, // EOF
             Ok(n) => {
-                // Only the new line, with the five bytes before it that an
-                // `endobj` split across lines could start in, can hold an
-                // `endobj` not already seen: searching everything read so far
-                // after every line cost quadratic time on an object of many
-                // short lines.
-                let search_from = content.len().saturating_sub(5);
                 content.extend_from_slice(&line);
                 *bytes_read += n;
 
                 if *bytes_read > MAX_OBJECT_SIZE {
+                    if object_end.passed_over().is_some() {
+                        break;
+                    }
                     return Err(Error::InvalidPdf("Object too large".to_string()));
                 }
 
                 // Check if we've found endobj
-                if content[search_from..].windows(6).any(|w| w == b"endobj") {
+                found = object_end.find_in(&line);
+                if found.is_some() {
                     break;
                 }
             },
             Err(e) => return Err(Error::Io(e)),
         }
     }
+
+    let value_at = memchr::memmem::find(&content, b"obj").map_or(0, |at| at + 3);
+    content.truncate(match found {
+        Some(found) => object_end.of_ended(&content, value_at, found),
+        None => object_end.of_unended(&content, value_at),
+    });
 
     // Parse: "obj_num gen obj <object> endobj"
     use crate::lexer::token;

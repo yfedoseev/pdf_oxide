@@ -23,15 +23,17 @@
 
 use std::collections::BTreeSet;
 
+use super::known_place::{farther, is_close, Known, KnownMatrix, Wholes};
 use super::options::{RedactionOptions, RedactionReport};
 use super::overlay::region_overlay_ops;
 use super::painted_path::{Area, DevicePath, Pen};
-use super::region::{RegionSet, DEFAULT_EDGE_PADDING};
+use super::region::{RegionLooks, RegionSet, DEFAULT_EDGE_PADDING};
 use super::serialize::serialize_operator;
 use super::text_engine::{
     forget_replacement_text, redact_visible_text, FontMetrics, PenChange, VisibleTextResult,
     GLYPH_ENVELOPE, MAX_DECLARED_EXTENT,
 };
+use super::unused_state::{place_by_text_matrix, without_unused_state};
 use crate::content::parser::{
     effective_max_operators, parse_content_stream, validate_content_stream,
 };
@@ -594,6 +596,17 @@ impl FontMetrics for FontInfoMetrics {
         byte_width == 1 && code == 32
     }
 
+    fn is_blank(&self, font: &str, code: u32, byte_width: usize) -> bool {
+        let Some(fi) = self.fonts.get(font) else {
+            return false;
+        };
+        let text = fi.char_to_unicode_str(code);
+        // A font made for one file may have its space at any code; that it marks nothing
+        // is then for its program to say, whose outline is read for no other glyph.
+        text.is_some_and(|text| text.chars().all(char::is_whitespace))
+            && (self.is_word_space(font, code, byte_width) || fi.marks_nothing(code))
+    }
+
     fn redaction_safe_show(&self, font: &str, bytes: &[u8]) -> bool {
         // Identity-H codes are exactly two bytes; an odd-length show string
         // cannot be split into whole codes without guessing a boundary, so
@@ -627,13 +640,21 @@ pub fn redact_content_stream(
     Ok((covered(&redacted.content, &redacted.covers), redacted.report))
 }
 
-/// The content stream that shows `content` with `covers` drawn over it.
+/// The content stream that shows `content` with `covers` drawn over it, as on a page
+/// where nothing was drawn before.
 ///
-/// Content may leave a changed coordinate system behind, such as one turned
-/// upside down by a `cm` that no `Q` ends. The covers are placed on the page as
-/// it was at the start of the stream, which the pair of `q` and `Q` restores.
+/// Warns when the content can hide or move the covers all the same. What they mark is
+/// removed from it.
 pub(crate) fn covered(content: &[u8], covers: &[u8]) -> Vec<u8> {
-    [&b"q\n"[..], content, b"Q\n", covers].concat()
+    let isolation = crate::content::isolation::Isolation::of(content);
+    if isolation.is_unsure && !covers.is_empty() {
+        crate::extractors::warnings::report_content_skipped(
+            "a redacted content stream can leave a state behind that hides the blocks over the \
+             redacted areas; what they mark is removed"
+                .to_string(),
+        );
+    }
+    isolation.between(content, covers)
 }
 
 /// A content stream with its redacted regions wiped.
@@ -644,6 +665,8 @@ pub(crate) struct RedactedContent {
     pub covers: Vec<u8>,
     pub report: RedactionReport,
     pub marks: TouchedMarks,
+    /// The names of the fonts that removed text was in.
+    pub fonts_cut: BTreeSet<String>,
 }
 
 /// The marked content a redaction reached, for the caller to scrub outside
@@ -667,6 +690,7 @@ pub(crate) fn redact_content(
     opts: &RedactionOptions,
     fonts: &dyn FontMetrics,
 ) -> Result<RedactedContent> {
+    let looks = RegionLooks::begin();
     refuse_unreadable(content)?;
     let ops = parse_content_stream(content)?;
     if ops.len() >= effective_max_operators() {
@@ -676,6 +700,8 @@ pub(crate) fn redact_content(
             effective_max_operators()
         )));
     }
+    refuse_inline_images_of_unknown_end(&ops)?;
+    let wholes = Wholes::of(content);
     let visible = if opts.optional_content == crate::redaction::OcgPolicy::Keep {
         VisibleContent {
             operators: ops,
@@ -687,14 +713,19 @@ pub(crate) fn redact_content(
     let VisibleTextResult {
         text: te,
         lost_the_place,
+        is_far_off,
+        falls_apart,
+        is_moved,
+        fonts_cut,
     } = redact_visible_text(
         &visible.operators,
-        &visible.hidden_shows,
+        (&visible.hidden_shows, wholes),
         regions,
         opts.edge_padding,
         fonts,
     );
 
+    looks.check()?;
     if lost_the_place {
         return Err(Error::Unsupported(
             "text follows text of a hidden layer whose widths are not known, so where it stands \
@@ -703,11 +734,23 @@ pub(crate) fn redact_content(
         ));
     }
 
+    if is_far_off {
+        return Err(far_off());
+    }
+
+    if falls_apart {
+        return Err(Error::Unsupported(
+            "the text left of a content stream falls into more pieces than a stream can have; \
+             redaction is refused"
+                .to_string(),
+        ));
+    }
+
     if te.unsupported_font {
         return Err(Error::Unsupported(
             "some text is in a font from which its place cannot be told: a composite font that is \
              not read by Identity-H or whose descendant font cannot be read, a font that is \
-             missing or of an unknown type, or a Type 3 font that does not say how far its \
+             missing, of an unknown type or has a name of more than 4,096 bytes, or a Type 3 font that does not say how far its \
              glyphs reach; redaction is refused rather than risk leaving text"
                 .to_string(),
         ));
@@ -722,13 +765,24 @@ pub(crate) fn redact_content(
     }
 
     // Same reasoning, applied to the content the text path never looked at.
-    let unwiped = find_unwiped_content(&visible, regions, opts.edge_padding, fonts);
+    let unwiped = find_unwiped_content((&visible, wholes), regions, opts.edge_padding, fonts);
+    looks.check()?;
+    if unwiped.is_far_off {
+        return Err(far_off());
+    }
     if !unwiped.is_empty() {
         return Err(Error::Unsupported(unwiped.describe()));
     }
 
     let mut body = Vec::with_capacity(content.len());
-    for op in &te.operators {
+    let mut operators = te.operators;
+    if te.glyphs_removed > 0 {
+        operators = without_unused_state(operators);
+    }
+    if is_moved {
+        place_by_text_matrix(&mut operators);
+    }
+    for op in &operators {
         serialize_operator(&mut body, op);
     }
 
@@ -742,7 +796,7 @@ pub(crate) fn redact_content(
         regions: regions.len(),
         glyphs_removed: te.glyphs_removed,
         annotations_removed: 0,
-        fonts_scrubbed: 0,
+        fonts_scrubbed: fonts_cut.len(),
         bytes_removed: te.bytes_removed,
         ..RedactionReport::default()
     };
@@ -754,7 +808,17 @@ pub(crate) fn redact_content(
         covers,
         report,
         marks,
+        fonts_cut,
     })
+}
+
+/// What is drawn after moves that single precision numbers do not hold.
+fn far_off() -> Error {
+    Error::Unsupported(
+        "the content moves so far away and back that where it then draws cannot be told; \
+         redaction is refused rather than risk leaving content"
+            .to_string(),
+    )
 }
 
 /// Refuse content that cannot be read without a guess (§7.8.2). The parser goes
@@ -768,6 +832,25 @@ fn refuse_unreadable(content: &[u8]) -> Result<()> {
              certainty; redaction is refused rather than risk leaving text: {e}"
         ))
     })
+}
+
+/// Refuse content with an unfiltered inline image whose data is not the samples
+/// its dictionary declares. Where such an image ends is for each reader to
+/// guess (§8.9.7), and text taken here for a part of its data would be left.
+fn refuse_inline_images_of_unknown_end(ops: &[Operator]) -> Result<()> {
+    let has_one = ops.iter().any(|op| {
+        matches!(op, Operator::InlineImage { dict, data }
+            if !crate::content::parser::inline_image_data_is_its_samples(dict, data))
+    });
+    if has_one {
+        return Err(Error::Unsupported(
+            "the page has an inline image whose data is not of the size it declares, so \
+             where the image ends and the content goes on is uncertain; redaction is refused \
+             rather than risk leaving text"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Content without what the document hides by default.
@@ -1083,6 +1166,8 @@ fn ends_a_path(op: &Operator) -> bool {
 /// else stays redactable, which a blanket refusal would not allow.
 #[derive(Debug, Default)]
 struct UnwipedContent {
+    /// Something other than text was moved so far that it may be in a region all the same.
+    is_far_off: bool,
     /// Image XObjects drawn by `Do`, and inline images, whose placement meets
     /// a region.
     images: Vec<String>,
@@ -1161,7 +1246,7 @@ impl UnwipedContent {
 /// Walk the content stream tracking the CTM, and report anything a region
 /// covers that the engine will not remove.
 fn find_unwiped_content(
-    content: &VisibleContent,
+    (content, wholes): (&VisibleContent, Wholes),
     regions: &RegionSet,
     min_padding: f32,
     resources: &dyn FontMetrics,
@@ -1172,7 +1257,28 @@ fn find_unwiped_content(
     // whether a soft mask is in force, the clipping area's device box
     // (None: the clip is the whole page), whether the clip has a shape
     // other than a box, and the pen.
-    let mut stack: Vec<(Matrix, bool, bool, Option<Area>, bool, Pen)> = Vec::new();
+    let mut stack: Vec<((Matrix, KnownMatrix), bool, bool, Option<Area>, bool, Pen)> = Vec::new();
+    let mut known_ctm = KnownMatrix::identity();
+    let mut stray = PathStray::default();
+    let all_regions = regions
+        .regions
+        .iter()
+        .map(|region| {
+            let [x0, y0, x1, y1] = region.bbox;
+            Area { x0, y0, x1, y1 }.grown(region.effective_padding(min_padding))
+        })
+        .reduce(|a, b| Area {
+            x0: a.x0.min(b.x0),
+            y0: a.y0.min(b.y0),
+            x1: a.x1.max(b.x1),
+            y1: a.y1.max(b.y1),
+        })
+        .unwrap_or(Area {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 0.0,
+            y1: 0.0,
+        });
     let mut pen = Pen::default();
     // `scn` with a pattern name makes the fill a pattern (§8.7.3.1). A
     // tiling pattern's cell is content of its own, and so is a shading that
@@ -1205,14 +1311,64 @@ fn find_unwiped_content(
         {
             found.hidden_clips += 1;
         }
-        match op {
-            Operator::SaveState => {
-                stack.push((ctm, fill_carries_content, soft_mask, clip, clip_has_shape, pen))
+        found.is_far_off |= match op {
+            Operator::Do { name } => may_draw_in_a_region(
+                &resources.xobject(name),
+                &ctm,
+                &known_ctm,
+                regions,
+                min_padding,
+            ),
+            Operator::InlineImage { .. } => may_draw_in_a_region(
+                &crate::redaction::XObjectPlacement::Image,
+                &ctm,
+                &known_ctm,
+                regions,
+                min_padding,
+            ),
+            _ if ends_a_path(op) => {
+                let ended = std::mem::take(&mut stray);
+                // A path that neither paints nor clips leaves nothing.
+                (clip_pending || !matches!(op, Operator::EndPath)) && {
+                    if closes_its_path(op) {
+                        path.close();
+                    }
+                    let is_stroked =
+                        !matches!(op, Operator::Fill | Operator::FillEvenOdd | Operator::EndPath);
+                    let (reach, astray) = if is_stroked {
+                        let width = pen.width * pen.miter_limit.max(2.0);
+                        let pen_strays = known_ctm.strays_from(&ctm, width);
+                        (pen.reach(&ctm, &path), farther(ended.of_any_edge, pen_strays))
+                    } else {
+                        (0.0, ended.of_near_edges)
+                    };
+                    !is_close(astray) && {
+                        let reach = reach + astray as f32;
+                        let painted = Area::around(path.points())
+                            .filter(|_| reach.is_finite())
+                            .map(|area| area.grown(reach));
+                        paints_in_a_region(painted, None, regions, min_padding)
+                    }
+                }
             },
+            _ => {
+                stray.add(op, (&ctm, &known_ctm), wholes, &all_regions);
+                false
+            },
+        };
+        match op {
+            Operator::SaveState => stack.push((
+                (ctm, known_ctm),
+                fill_carries_content,
+                soft_mask,
+                clip,
+                clip_has_shape,
+                pen,
+            )),
             Operator::RestoreState => {
                 if let Some((m, carries, masked, saved_clip, saved_shape, saved_pen)) = stack.pop()
                 {
-                    ctm = m;
+                    (ctm, known_ctm) = m;
                     fill_carries_content = carries;
                     soft_mask = masked;
                     clip = saved_clip;
@@ -1255,15 +1411,16 @@ fn find_unwiped_content(
             | Operator::SetStrokeCmyk { .. } => pen.carries_content = false,
             Operator::SetMiterLimit { limit } => pen.miter_limit = *limit,
             Operator::Cm { a, b, c, d, e, f } => {
-                ctm = Matrix {
+                let by = Matrix {
                     a: *a,
                     b: *b,
                     c: *c,
                     d: *d,
                     e: *e,
                     f: *f,
-                }
-                .multiply(&ctm);
+                };
+                ctm = by.multiply(&ctm);
+                known_ctm = KnownMatrix::given(&by, wholes).multiply(&known_ctm);
             },
             Operator::MoveTo { x, y } => path.begin(to_device(&ctm, *x, *y)),
             Operator::LineTo { x, y } => path.go_to(to_device(&ctm, *x, *y)),
@@ -1305,12 +1462,7 @@ fn find_unwiped_content(
             | Operator::FillStrokeEvenOdd
             | Operator::CloseFillStroke
             | Operator::CloseFillStrokeEvenOdd => {
-                if matches!(
-                    op,
-                    Operator::CloseAndStroke
-                        | Operator::CloseFillStroke
-                        | Operator::CloseFillStrokeEvenOdd
-                ) {
+                if closes_its_path(op) {
                     path.close();
                 }
                 // Only a *fill* can be an opaque cover; a stroked rectangle
@@ -1436,6 +1588,120 @@ fn find_unwiped_content(
     found
 }
 
+/// Whether `op` closes the path that it paints.
+fn closes_its_path(op: &Operator) -> bool {
+    matches!(
+        op,
+        Operator::CloseAndStroke | Operator::CloseFillStroke | Operator::CloseFillStrokeEvenOdd
+    )
+}
+
+/// Whether what an operator draws in the matrix `ctm` may be elsewhere than that says, and in
+/// a region.
+fn may_draw_in_a_region(
+    drawn: &crate::redaction::XObjectPlacement,
+    ctm: &Matrix,
+    known_ctm: &KnownMatrix,
+    regions: &RegionSet,
+    min_padding: f32,
+) -> bool {
+    let (sides, found, known) = match *drawn {
+        crate::redaction::XObjectPlacement::Form { bbox, matrix } => {
+            let [a, b, c, d, e, f] = matrix;
+            let form = Matrix { a, b, c, d, e, f };
+            let known = KnownMatrix::given(&form, Wholes::Rounded).multiply(known_ctm);
+            (bbox, form.multiply(ctm), known)
+        },
+        _ => ([0.0, 0.0, 1.0, 1.0], *ctm, *known_ctm),
+    };
+    let reach = sides
+        .iter()
+        .fold(0.0, |most: f32, side| most.max(side.abs()));
+    let stray = known.strays_from(&found, reach);
+    if is_close(stray) {
+        return false;
+    }
+    let [x0, y0, x1, y1] = sides;
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
+        let corner = found.transform_point(x, y);
+        (corner.x, corner.y)
+    });
+    let stray = stray as f32;
+    let around = Area::around(&corners)
+        .filter(|_| stray.is_finite())
+        .map(|area| area.grown(stray));
+    paints_in_a_region(around, None, regions, min_padding)
+}
+
+/// How far the points of a path may be from where it is looked for.
+#[derive(Default)]
+struct PathStray {
+    of_any_edge: f64,
+    /// Without the edges of upright rectangles that are beyond all regions, and stay there.
+    of_near_edges: f64,
+}
+
+impl PathStray {
+    /// Takes in what `op` adds to the path, in the matrix as it is used and as it is known.
+    fn add(
+        &mut self,
+        op: &Operator,
+        (ctm, known_ctm): (&Matrix, &KnownMatrix),
+        wholes: Wholes,
+        regions: &Area,
+    ) {
+        let mut add = |points: &[(f32, f32)]| {
+            for &(x, y) in points {
+                let found = ctm.transform_point(x, y);
+                let point = (Known::given(x, wholes), Known::given(y, wholes));
+                let (across, up) = known_ctm.point_strays_from(point, (found.x, found.y));
+                let stray = farther(across, up);
+                self.of_any_edge = farther(self.of_any_edge, stray);
+                self.of_near_edges = farther(self.of_near_edges, stray);
+            }
+        };
+        match *op {
+            Operator::MoveTo { x, y } | Operator::LineTo { x, y } => add(&[(x, y)]),
+            Operator::CurveTo {
+                x1,
+                y1,
+                x2,
+                y2,
+                x3,
+                y3,
+            } => add(&[(x1, y1), (x2, y2), (x3, y3)]),
+            Operator::CurveToV { x2, y2, x3, y3 } => add(&[(x2, y2), (x3, y3)]),
+            Operator::CurveToY { x1, y1, x3, y3 } => add(&[(x1, y1), (x3, y3)]),
+            Operator::Rectangle {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let is_upright = (ctm.b == 0.0 && ctm.c == 0.0) || (ctm.a == 0.0 && ctm.d == 0.0);
+                let stays_beyond = |found: f32, stray: f64, from: f32, to: f32| {
+                    let found = f64::from(found);
+                    is_upright && (found - stray > f64::from(to) || found + stray < f64::from(from))
+                };
+                let given = |value| Known::given(value, wholes);
+                for (wide, high) in [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)] {
+                    let found = ctm.transform_point(x + wide, y + high);
+                    let point = (given(x).plus(given(wide)), given(y).plus(given(high)));
+                    let (across, up) = known_ctm.point_strays_from(point, (found.x, found.y));
+                    self.of_any_edge = farther(self.of_any_edge, farther(across, up));
+                    if !stays_beyond(found.x, across, regions.x0, regions.x1) {
+                        self.of_near_edges = farther(self.of_near_edges, across);
+                    }
+                    if !stays_beyond(found.y, up, regions.y0, regions.y1) {
+                        self.of_near_edges = farther(self.of_near_edges, up);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
 /// The clipping area after intersecting `clip` with the box of `path`, both
 /// in device space. A path with no finite box leaves the clip as it was, and
 /// one apart from the clip leaves a single point, which over-reports what is
@@ -1474,7 +1740,10 @@ fn paints_in_a_region(
     regions: &RegionSet,
     min_padding: f32,
 ) -> bool {
-    regions.regions.iter().any(|region| {
+    let Some(regions) = regions.looked_at() else {
+        return true;
+    };
+    regions.iter().any(|region| {
         let [x0, y0, x1, y1] = region.bbox;
         let bare = Area { x0, y0, x1, y1 };
         let padded = bare.grown(region.effective_padding(min_padding));
@@ -1489,12 +1758,12 @@ fn paints_in_a_region(
 /// edge is uncertain; dashes and patterns are content.
 fn cover_within_the_stroke(fill: Area, pen: &Pen, reach: f32, min_padding: f32) -> Area {
     /// What a product of matrices adds to a width as large as the padding.
-    const ROUNDING: f32 = 1e-4;
+    const PADDING_ROUNDING: f32 = 1e-4;
     let is_plain = !pen.is_dashed && !pen.carries_content;
     if !is_plain {
         // The thinnest line still marks a pixel at the edge (§8.4.3.2).
         fill.grown(-reach.max(DEFAULT_EDGE_PADDING))
-    } else if reach <= min_padding + ROUNDING {
+    } else if reach <= min_padding + PADDING_ROUNDING {
         fill
     } else {
         fill.grown(-reach)

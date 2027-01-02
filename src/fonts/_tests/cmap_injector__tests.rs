@@ -55,3 +55,27 @@ fn segment_coalescing_consecutive_cps_consecutive_gids() {
     // Should have 1 real segment + 1 sentinel = 2 segments → 4.
     assert_eq!(seg_count_x2, 4);
 }
+
+/// A program of `count` tables that all are the `length` bytes after the directory.
+fn overlapping(count: u16, length: u32) -> Vec<u8> {
+    let mut font = Vec::new();
+    write_be_u32(&mut font, 0x0001_0000);
+    write_be_u16(&mut font, count);
+    font.extend([0; 6]);
+    for i in 0..count {
+        write_be_u32(&mut font, 0x7a30_3030 + u32::from(i));
+        write_be_u32(&mut font, 0);
+        write_be_u32(&mut font, 12 + 16 * u32::from(count));
+        write_be_u32(&mut font, length);
+    }
+    font.resize(font.len() + length as usize, 7);
+    font
+}
+
+/// Tables that lie over one another are not each copied.
+#[test]
+fn test_overlapping_tables_are_not_copied() {
+    let map = HashMap::from([(0x41, 1)]);
+    assert!(inject_unicode_cmap(&overlapping(1, 4096), &map).is_some());
+    assert!(inject_unicode_cmap(&overlapping(300, 65_536), &map).is_none());
+}

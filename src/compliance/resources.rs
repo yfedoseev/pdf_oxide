@@ -152,6 +152,62 @@ pub(crate) fn resolve_dict(doc: &PdfDocument, obj: &Object) -> Option<SharedDict
     SharedDict::of(resolve(doc, obj)?)
 }
 
+/// Where an entry of a dictionary is kept: the number of the object it refers to, or its
+/// own place in memory, which is its own while the walk holds the dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Place {
+    Object(u32),
+    InPlace(usize),
+    Absent,
+}
+
+impl Place {
+    fn of(entry: Option<&Object>) -> Self {
+        match entry {
+            Some(Object::Reference(r)) => Self::Object(r.id),
+            Some(direct) => Self::InPlace(std::ptr::from_ref(direct) as usize),
+            None => Self::Absent,
+        }
+    }
+}
+
+/// The lists of resources gone through so far. Pages may share a whole dictionary of
+/// resources, or one list of it, and what is the same in each is looked at once. One list
+/// may stand for several categories, and is then looked at for each.
+#[derive(Debug, Default)]
+pub(crate) struct ListsSeen(HashSet<(&'static str, [Place; 2])>);
+
+impl ListsSeen {
+    /// Whether the `category` of `resources` is a list not seen before.
+    pub(crate) fn is_new(&mut self, resources: &Dict, category: &'static str) -> bool {
+        let places = [Place::of(resources.get(category)), Place::Absent];
+        self.0.insert((category, places))
+    }
+
+    /// The same of a list that `content` is read with.
+    pub(crate) fn is_new_for(
+        &mut self,
+        content: &Arc<ContentUse>,
+        resources: &Dict,
+        category: &'static str,
+    ) -> bool {
+        let content = Place::InPlace(Arc::as_ptr(content) as usize);
+        let places = [content, Place::of(resources.get(category))];
+        self.0.insert((category, places))
+    }
+
+    /// The same of a list that is read together with that of another category.
+    pub(crate) fn is_new_with(
+        &mut self,
+        resources: &Dict,
+        category: &'static str,
+        other: &str,
+    ) -> bool {
+        let places = [category, other].map(|name| Place::of(resources.get(name)));
+        self.0.insert((category, places))
+    }
+}
+
 /// What to visit: a resource dictionary with the content that draws with it —
 /// a page's, a stream's (a form, appearance or tiling pattern), or a Type 3
 /// font's glyph procedures.
@@ -183,6 +239,9 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
     let mut queue: Vec<(String, Pending)> = Vec::new();
     // Pages may name one content stream: it is read once and shared.
     let mut page_content: HashMap<Contents, Arc<ContentUse>> = HashMap::new();
+    // So may they name one dictionary of resources.
+    let mut page_resources: HashMap<u32, SharedDict> = HashMap::new();
+    let mut lists = ListsSeen::default();
 
     // Queued in reverse so that popping visits page 1 first.
     for (index, page_ref) in pages.iter().enumerate().rev() {
@@ -269,8 +328,22 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                         Err(e) => walk.content_unread(format!("{where_} content ({e})")),
                     }
                 }
-                match resources.map(|r| resolve_dict(doc, &r)) {
-                    Some(Some(d)) => d,
+                let number = resources
+                    .as_ref()
+                    .and_then(Object::as_reference)
+                    .map(|r| r.id);
+                let resources = resources.map(|r| {
+                    number
+                        .and_then(|number| page_resources.get(&number).cloned())
+                        .or_else(|| resolve_dict(doc, &r))
+                });
+                match resources {
+                    Some(Some(d)) => {
+                        if let Some(number) = number {
+                            page_resources.entry(number).or_insert_with(|| d.clone());
+                        }
+                        d
+                    },
                     Some(None) => {
                         walk.resource_unread(format!("{where_} /Resources"));
                         SharedDict::default()
@@ -292,7 +365,7 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                     },
                 };
                 if read != ContentRead::Nothing {
-                    match stream.decode_stream_data() {
+                    match doc.stream_data_at(&obj) {
                         Ok(data) => content.push(Arc::new(ContentUse::read(&data, read))),
                         Err(e) => walk.content_unread(format!("{where_} content ({e})")),
                     }
@@ -321,8 +394,8 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
                     let mut procs: Vec<(&String, &Object)> = procs.iter().collect();
                     procs.sort_by_key(|(glyph, _)| *glyph);
                     for (glyph, proc_) in procs {
-                        match resolve(doc, proc_).map(|s| s.decode_stream_data()) {
-                            Some(Ok(data)) => content.push(Arc::new(ContentUse::read(&data, read))),
+                        match doc.stream_data_at(proc_) {
+                            Ok(data) => content.push(Arc::new(ContentUse::read(&data, read))),
                             _ => walk.content_unread(format!("{where_} glyph {glyph}")),
                         }
                     }
@@ -335,9 +408,11 @@ pub(crate) fn walk_resources_with(doc: &PdfDocument, read: ContentRead) -> Resou
 
         // Forms, Type 3 fonts and tiling patterns inside carry resources and
         // content too. Queued in reverse name order so they pop in order.
-        let nested = |category: &str| {
-            resources
-                .get(category)
+        let mut nested = |category: &'static str| {
+            lists
+                .is_new(&resources, category)
+                .then(|| resources.get(category))
+                .flatten()
                 .and_then(|c| resolve_dict(doc, c))
                 .map(|m| {
                     let mut v: Vec<(String, Object)> =

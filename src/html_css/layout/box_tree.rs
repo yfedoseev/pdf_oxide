@@ -29,7 +29,7 @@
 use thiserror::Error;
 
 use crate::html_css::css::{
-    cascade, parse_property, ComputedStyles, ResolvedValue, Stylesheet, Value,
+    cascade_for_conversion, parse_property, ComputedStyles, ResolvedValue, Stylesheet, Value,
 };
 use crate::html_css::html::{Dom, NodeId, NodeKind};
 
@@ -247,7 +247,7 @@ fn build_subtree<'i>(
             let element = dom
                 .element(node_id)
                 .expect("NodeKind::Element guarantees DomElement");
-            let inherited = cascade(stylesheet, element, parent_styles);
+            let inherited = cascade_for_conversion(stylesheet, element, parent_styles);
             // The element's `style` attribute is part of its cascade: its
             // `display`, `float` and `position` decide its box as a rule's do.
             let mut styles: ComputedStyles<'_> = inherited.clone();

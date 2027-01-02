@@ -72,3 +72,33 @@ fn reduce_16_to_8_rounds_to_nearest() {
         );
     }
 }
+
+/// JPEG data has a size of its own (§7.4.8), and is brought to the one the dictionary states.
+#[test]
+fn test_a_jpeg_of_another_size_than_stated_is_written_in_the_stated_one() {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&[128; 8 * 4 * 3], 8, 4, image::ExtendedColorType::Rgb8)
+        .expect("jpeg");
+    let image = PdfImage::new(5, 9, ColorSpace::DeviceRGB, 8, ImageData::Jpeg(jpeg));
+    let png = image.to_png_bytes().expect("png");
+    let written = image::load_from_memory(&png).expect("a PNG").to_rgb8();
+    assert_eq!(written.dimensions(), (5, 9));
+}
+
+/// A JPEG image is encoded in the size its data is decoded to, also when it is stated to
+/// have none.
+#[test]
+fn test_a_jpeg_stated_to_have_no_size_is_an_error_or_a_whole_picture() {
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&[128; 8 * 4 * 3], 8, 4, image::ExtendedColorType::Rgb8)
+        .expect("jpeg");
+    for (width, height) in [(0, 4), (8, 0), (0, 0)] {
+        let data = ImageData::Jpeg(jpeg.clone());
+        let image = PdfImage::new(width, height, ColorSpace::DeviceRGB, 8, data);
+        let png = image.to_png_bytes().expect("png");
+        let written = image::load_from_memory(&png).expect("a PNG").to_rgb8();
+        assert_eq!(written.dimensions(), (8, 4), "{width} x {height}");
+    }
+}

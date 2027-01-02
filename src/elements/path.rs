@@ -659,6 +659,7 @@ impl PathContent {
 
         let mut subpaths: Vec<Vec<(f32, f32)>> = Vec::new();
         let mut current: Vec<(f32, f32)> = Vec::new();
+        let mut flattened = 0_usize;
         let mut pos = (0.0_f32, 0.0_f32);
         let mut start = (0.0_f32, 0.0_f32);
 
@@ -688,7 +689,13 @@ impl PathContent {
                         start = pos;
                         current.push(pos);
                     }
-                    flatten_cubic(pos, (c1x, c1y), (c2x, c2y), (ex, ey), tol, 0, &mut current);
+                    if flattened < MAX_FLATTENED_POINTS {
+                        let before = current.len();
+                        flatten_cubic(pos, (c1x, c1y), (c2x, c2y), (ex, ey), tol, 0, &mut current);
+                        flattened += current.len() - before;
+                    } else {
+                        current.push((ex, ey));
+                    }
                     pos = (ex, ey);
                 },
                 PathOperation::Rectangle(x, y, w, h) => {
@@ -767,9 +774,14 @@ const MAX_STRAIGHT_PIECES: usize = 20_000;
 /// when given a non-positive or non-finite value, so subdivision terminates.
 const FLATTEN_TOLERANCE_FLOOR: f32 = 1e-3;
 
-/// Hard recursion-depth backstop for adaptive cubic subdivision. The flatness
-/// test halts long before this in practice; it only guards pathological input.
-const FLATTEN_MAX_DEPTH: u8 = 24;
+/// The most times a curve is halved, which makes 4,096 pieces of it: each
+/// halving brings the chords four times closer, so a curve as wide as the
+/// largest page (14,400 units, Annex C.2) is then within 0.001 of them.
+const FLATTEN_MAX_DEPTH: u8 = 12;
+
+/// How many points the curves of one path are divided into; the curves beyond
+/// are drawn as their chords.
+const MAX_FLATTENED_POINTS: usize = 1 << 20;
 
 /// Move a finished subpath from `current` into `out`, discarding it if it has
 /// fewer than two points. A lone point is a subpath that adds no segment and
@@ -800,7 +812,11 @@ fn flatten_cubic(
     // p3 are on the chord, the curve's deviation from the chord is bounded by
     // the larger control-point offset. When that is within `tol`, a single
     // straight segment is a good-enough approximation.
-    if depth >= FLATTEN_MAX_DEPTH || cubic_is_flat(p0, p1, p2, p3, tol) {
+    // One with a control point that is no number has no such offset.
+    let is_finite = [p0, p1, p2, p3]
+        .iter()
+        .all(|(x, y)| x.is_finite() && y.is_finite());
+    if depth >= FLATTEN_MAX_DEPTH || !is_finite || cubic_is_flat(p0, p1, p2, p3, tol) {
         out.push(p3);
         return;
     }

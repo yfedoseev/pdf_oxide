@@ -108,3 +108,31 @@ fn test_a_page_of_a_few_overlapping_inks_draws_every_knockout() {
         "{visits} visits: a knockout over ink was skipped"
     );
 }
+
+/// A space is asked for its inks once, however often it is named, and has no more than
+/// Annex C lets it have.
+#[test]
+fn test_the_inks_of_a_space_are_those_annex_c_allows() {
+    let names: String = (0..40).map(|i| format!("/Ink{i} ")).collect();
+    let content = "/Many cs 0.5 scn 0 0 9 9 re f ".repeat(3);
+    let pdf = format!(
+        "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+         2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+         3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 4 0 R /Resources \
+         << /ColorSpace << /Many [/DeviceN [{names}] /DeviceGray 5 0 R] >> >> >>\nendobj\n\
+         4 0 obj\n<< /Length {} >>\nstream\n{content}\nendstream\nendobj\n\
+         5 0 obj\n<< /FunctionType 2 /Domain [0 1] /N 1 >>\nendobj\n\
+         trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+        content.len()
+    );
+    let doc = PdfDocument::from_bytes(pdf.into_bytes()).expect("open");
+    let found = InksFound::default();
+    let mut inks: Vec<String> = collect_referenced_inks(&doc, 0, &found)
+        .expect("inks")
+        .into_iter()
+        .collect();
+    inks.sort();
+    let mut expected: Vec<String> = (0..32).map(|i| format!("Ink{i}")).collect();
+    expected.sort();
+    assert_eq!(inks, expected);
+}

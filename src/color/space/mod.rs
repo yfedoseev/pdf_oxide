@@ -18,7 +18,9 @@
 
 mod context;
 
-pub(crate) use context::{IccTransformCache, ResolutionContext, TintProgramCache};
+pub(crate) use context::{
+    IccTransformCache, NamedSpaces, ResolutionContext, SharedSpaces, TintProgramCache,
+};
 
 use crate::object::Object;
 
@@ -169,7 +171,7 @@ fn resolve_iccbased(
     let loaded = match head {
         Some(_) => None,
         None => {
-            let Some(stream) = arr.get(1).and_then(|o| ctx.doc.resolve_object(o).ok()) else {
+            let Some(stream) = arr.get(1).and_then(|o| ctx.doc.resolve_shared(o).ok()) else {
                 report_unresolved(ctx, "ICCBased", "profile stream");
                 return first_as_gray(components);
             };
@@ -178,7 +180,7 @@ fn resolve_iccbased(
     };
     let Some(dict) = head
         .as_deref()
-        .or_else(|| loaded.as_ref().and_then(Object::as_dict))
+        .or_else(|| loaded.as_deref().and_then(Object::as_dict))
     else {
         report_unresolved(ctx, "ICCBased", "profile stream");
         return first_as_gray(components);
@@ -195,9 +197,9 @@ fn resolve_iccbased(
             None => true,
             Some(alternate) => ctx
                 .doc
-                .resolve_object(alternate)
+                .resolve_shared(alternate)
                 .ok()
-                .as_ref()
+                .as_deref()
                 .and_then(Object::as_name)
                 .is_some_and(|name| matches!(name, "DeviceGray" | "DeviceRGB" | "DeviceCMYK")),
         };
@@ -221,7 +223,7 @@ fn resolve_iccbased(
         let resolved_stream = match &loaded {
             Some(stream) => stream,
             None => {
-                let Some(stream) = arr.get(1).and_then(|o| ctx.doc.resolve_object(o).ok()) else {
+                let Some(stream) = arr.get(1).and_then(|o| ctx.doc.resolve_shared(o).ok()) else {
                     report_unresolved(ctx, "ICCBased", "profile stream");
                     return first_as_gray(components);
                 };
@@ -246,10 +248,7 @@ fn resolve_iccbased(
         .map(|(&v, (lo, hi))| v.clamp(lo.min(hi), hi.max(lo)))
         .collect();
     if let Some(alternate) = dict.get("Alternate") {
-        let alternate = ctx
-            .doc
-            .resolve_object(alternate)
-            .unwrap_or_else(|_| alternate.clone());
+        let alternate = resolved_or_itself(alternate, ctx);
         // A device family named as the alternate is that family itself:
         // §8.6.5.6 substitutes Default* where a device space is selected,
         // and an ICCBased space's fallback is not such a selection. It is
@@ -289,7 +288,8 @@ fn through_embedded_profile(
     let parse = || {
         #[cfg(test)]
         tests::PROFILE_PARSES.with(|n| n.set(n.get() + 1));
-        let bytes = stream.decode_stream_data().ok()?;
+        let stated = arr.get(1).filter(|stated| stated.as_reference().is_some());
+        let bytes = ctx.doc.stream_data_at(stated.unwrap_or(stream)).ok()?;
         crate::color::IccProfile::parse(bytes, n).map(std::sync::Arc::new)
     };
     let profile = match (ctx.icc_transform_cache, arr.get(1).and_then(Object::as_reference)) {
@@ -390,11 +390,13 @@ fn resolve_separation_or_devicen(
             b: 0.0,
         };
     }
-    // §7.3.10: the names may be an indirect object.
-    let names = arr
-        .get(1)
-        .map(|o| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone()));
-    if names.as_ref().is_some_and(colorant_names_are_all_none) {
+    // §7.3.10: the names may be an indirect object. They are not copied: this is asked for
+    // each colour of a shading, and the file may name any number.
+    let names = arr.get(1).and_then(|o| ctx.doc.resolve_shared(o).ok());
+    let names = names.as_deref();
+    let count = names.and_then(Object::as_array).map_or(1, Vec::len);
+    let is_within_limits = count <= crate::limits::MAX_COLOUR_COMPONENTS;
+    if is_within_limits && names.is_some_and(colorant_names_are_all_none) {
         return SpaceColor::Discard;
     }
     let family = arr
@@ -410,20 +412,17 @@ fn resolve_separation_or_devicen(
     // §8.6.6.5: a colour in a DeviceN space gives one tint per colorant.
     // Fewer leave colorants with no tint, and the colour is not the space's.
     let colorants = match family {
-        "DeviceN" => names
-            .as_ref()
-            .and_then(Object::as_array)
-            .map_or(1, Vec::len),
+        "DeviceN" => count,
         _ => 1,
     };
-    if components.len() < colorants {
+    if components.len() < colorants || !is_within_limits {
         return invert_tint_fallback(components);
     }
     let (Some(alt_cs_obj), Some(func_obj)) = (arr.get(2), arr.get(3)) else {
         return invert_tint_fallback(components);
     };
     // The alternate colour space may itself be an indirect reference.
-    let Ok(alt_cs_resolved) = ctx.doc.resolve_object(alt_cs_obj) else {
+    let Ok(alt_cs_resolved) = ctx.doc.resolve_shared(alt_cs_obj) else {
         return invert_tint_fallback(components);
     };
     let Some(altspace_values) = eval_tint_transform(func_obj, components, ctx) else {
@@ -448,12 +447,40 @@ fn resolve_separation_or_devicen(
             first_as_gray(&altspace_values)
         },
         _ => {
-            if let Object::Array(_) = alt_cs_resolved {
+            if let Object::Array(_) = &*alt_cs_resolved {
                 resolve_at(&alt_cs_resolved, &altspace_values, ctx, depth + 1)
             } else {
                 first_as_gray(&altspace_values)
             }
         },
+    }
+}
+
+/// `object`, or the object it refers to, without a copy: a colour is asked for often. A
+/// reference that does not load stands for itself.
+fn resolved_or_itself<'a>(
+    object: &'a Object,
+    ctx: &ResolutionContext,
+) -> crate::document::Resolved<'a> {
+    let resolved = ctx.doc.resolve_shared(object);
+    resolved.unwrap_or(crate::document::Resolved::Borrowed(object))
+}
+
+/// The palette of an Indexed space whose lookup table is the stream `lookup` is or refers
+/// to, decoded once for the context's cache. `None` where it cannot be read.
+fn palette_of_stream(lookup: &Object, ctx: &ResolutionContext) -> Option<std::sync::Arc<[u8]>> {
+    // §8.6.6.3: 256 entries at most, each of a byte per component.
+    const MAX_PALETTE_BYTES: usize = 256 * crate::limits::MAX_COLOUR_COMPONENTS;
+    let read = || {
+        #[cfg(test)]
+        PALETTES_READ.with(|n| n.set(n.get() + 1));
+        let mut bytes = ctx.doc.stream_data_at(lookup).ok()?;
+        bytes.truncate(MAX_PALETTE_BYTES);
+        Some(bytes.into())
+    };
+    match (ctx.tint_program_cache, lookup.as_reference()) {
+        (Some(cache), Some(key)) => cache.palette(key, read),
+        _ => read(),
     }
 }
 
@@ -477,20 +504,26 @@ fn resolve_indexed(
         report_unresolved(ctx, "Indexed", "palette");
         return first_as_gray(components);
     }
-    let resolve = |o: &Object| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone());
-    let base = resolve(&arr[1]);
-    let hival = resolve(&arr[2]).as_integer().unwrap_or(0).clamp(0, 255) as usize;
+    let base = resolved_or_itself(&arr[1], ctx);
+    let hival = resolved_or_itself(&arr[2], ctx)
+        .as_integer()
+        .unwrap_or(0)
+        .clamp(0, 255) as usize;
     // §8.6.6.3: the index "should be an integer in the range 0 to hival. If
     // the value is a real number, it shall be rounded to the nearest
     // integer; if it is outside the range 0 to hival, it shall be adjusted
     // to the nearest value within that range."
     let idx = (components[0].round().max(0.0) as usize).min(hival);
-    let lookup = resolve(&arr[3]);
-    let palette: Vec<u8> = match &lookup {
-        Object::String(bytes) => bytes.clone(),
-        Object::Stream { .. } => match lookup.decode_stream_data() {
-            Ok(b) => b,
-            Err(_) => {
+    let lookup = resolved_or_itself(&arr[3], ctx);
+    let of_stream;
+    let palette: &[u8] = match &*lookup {
+        Object::String(bytes) => bytes,
+        Object::Stream { .. } => match palette_of_stream(&arr[3], ctx) {
+            Some(bytes) => {
+                of_stream = bytes;
+                &of_stream
+            },
+            None => {
                 report_unresolved(ctx, "Indexed", "palette");
                 return first_as_gray(components);
             },
@@ -527,8 +560,8 @@ fn resolve_indexed(
 /// §8.6.5.2: a CalGray component A is A^Gamma times the /WhitePoint in XYZ,
 /// converted to sRGB.
 fn resolve_calgray(arr: &[Object], components: &[f32], ctx: &ResolutionContext) -> SpaceColor {
-    let dict = arr.get(1).and_then(|d| ctx.doc.resolve_object(d).ok());
-    let Some(dict) = dict.as_ref().and_then(Object::as_dict) else {
+    let dict = arr.get(1).and_then(|d| ctx.doc.resolve_shared(d).ok());
+    let Some(dict) = dict.as_deref().and_then(Object::as_dict) else {
         return first_as_gray(components);
     };
     let g = components.first().copied().unwrap_or(0.0);
@@ -543,12 +576,10 @@ fn resolve_calrgb(arr: &[Object], components: &[f32], ctx: &ResolutionContext) -
         [a, b, c, ..] => [*a, *b, *c],
         _ => return first_as_gray(components),
     };
-    let dict = arr
-        .get(1)
-        .map(|o| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone()));
+    let dict = arr.get(1).map(|o| resolved_or_itself(o, ctx));
     // Table 64 defaults: Gamma [1 1 1], Matrix the identity.
     let (x, y, z) =
-        crate::color::CalRgb::from_dict(dict.as_ref().and_then(Object::as_dict)).to_xyz(a, b, c);
+        crate::color::CalRgb::from_dict(dict.as_deref().and_then(Object::as_dict)).to_xyz(a, b, c);
     let (r, g, b) = crate::color::xyz_to_srgb(x, y, z);
     clamped_rgb(r, g, b)
 }
@@ -557,8 +588,9 @@ fn resolve_calrgb(arr: &[Object], components: &[f32], ctx: &ResolutionContext) -
 /// ranges.
 fn resolve_lab(arr: &[Object], components: &[f32], ctx: &ResolutionContext) -> SpaceColor {
     // §7.3.10: the dictionary may be an indirect object.
-    let dict = arr.get(1).and_then(|d| ctx.doc.resolve_object(d).ok());
-    let (Some(dict), [l, a, b, ..]) = (dict.as_ref().and_then(Object::as_dict), components) else {
+    let dict = arr.get(1).and_then(|d| ctx.doc.resolve_shared(d).ok());
+    let (Some(dict), [l, a, b, ..]) = (dict.as_deref().and_then(Object::as_dict), components)
+    else {
         return first_as_gray(components);
     };
     let (r, g, b) = crate::color::Lab::from_dict(Some(dict)).to_srgb(*l, *a, *b);
@@ -577,18 +609,18 @@ fn base_component_ranges(base: &Object, ctx: &ResolutionContext, n: usize) -> Ve
     let param = || {
         base.as_array()
             .and_then(|a| a.get(1))
-            .map(|o| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone()))
+            .map(|o| resolved_or_itself(o, ctx))
     };
     match family {
         Some("Lab") if n == 3 => {
             let dict = param();
             let [amin, amax, bmin, bmax] =
-                crate::color::lab_range(dict.as_ref().and_then(Object::as_dict));
+                crate::color::lab_range(dict.as_deref().and_then(Object::as_dict));
             // §8.6.5.4: "The range of the first (L*) component shall be 0 to 100".
             vec![(0.0, 100.0), (amin, amax), (bmin, bmax)]
         },
         Some("ICCBased") if base.as_array().is_some() => {
-            match param().as_ref().and_then(Object::as_dict) {
+            match param().as_deref().and_then(Object::as_dict) {
                 Some(dict) => iccbased_ranges(dict, n),
                 None => vec![(0.0, 1.0); n],
             }
@@ -650,7 +682,7 @@ fn base_component_count(base: &Object, ctx: &ResolutionContext) -> usize {
         Some("DeviceCMYK" | "CMYK" | "CalCMYK") => 4,
         Some("ICCBased") => arr
             .get(1)
-            .map(|o| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone()))
+            .map(|o| resolved_or_itself(o, ctx))
             .and_then(|st| {
                 st.as_dict()
                     .and_then(|d| d.get("N").and_then(|n| n.as_integer()))
@@ -661,8 +693,9 @@ fn base_component_count(base: &Object, ctx: &ResolutionContext) -> usize {
         // §7.3.10: the names array may be indirect.
         Some("DeviceN") => arr
             .get(1)
-            .and_then(|o| ctx.doc.resolve_object(o).ok())
+            .and_then(|o| ctx.doc.resolve_shared(o).ok())
             .and_then(|o| o.as_array().map(Vec::len))
+            .filter(|&colorants| colorants <= crate::limits::MAX_COLOUR_COMPONENTS)
             .unwrap_or(0),
         _ => 0,
     }
@@ -850,6 +883,8 @@ pub(crate) fn space_color_rgb(
 #[cfg(test)]
 thread_local! {
     static TINT_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Palettes this thread has read from a stream.
+    static PALETTES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -878,7 +913,9 @@ pub(crate) fn eval_tint_transform(
     tints: &[f32],
     ctx: &ResolutionContext,
 ) -> Option<Vec<f32>> {
-    use crate::functions::pdf_function::{eval_pdf_function, prepare_function, PreparedFunction};
+    use crate::functions::pdf_function::{
+        eval_pdf_function, prepare_named, PreparedFunction, Room,
+    };
     if let (Some(cache), Some(key)) = (ctx.tint_program_cache, function.as_reference()) {
         if let Some(known) = cache.evaluated(key, tints) {
             return Some(known);
@@ -886,19 +923,24 @@ pub(crate) fn eval_tint_transform(
     }
     #[cfg(test)]
     TINT_EVALUATIONS.with(|n| n.set(n.get() + 1));
-    let resolved = ctx.doc.resolve_object(function).ok()?;
+    let resolved = ctx.doc.resolve_shared(function).ok()?;
     let prepare = || -> PreparedFunction {
         let calculator = ctx.tint_program_cache.and_then(|cache| {
             let dict = resolved.as_dict()?;
             if dict.get("FunctionType").and_then(Object::as_integer) != Some(4) {
                 return None;
             }
-            let bytes = resolved.decode_stream_data().ok()?;
-            cache.get_or_compile(&bytes).ok()
+            let bytes = ctx.doc.stream_data_at(function).ok()?;
+            cache.get_or_compile(&bytes)
         });
         match calculator {
             Some(program) => PreparedFunction::Calculator(program),
-            None => prepare_function(&resolved, ctx.doc),
+            // What is prepared for a reference is kept; for a function given
+            // directly it is not.
+            None => match (ctx.tint_program_cache, function.as_reference()) {
+                (Some(cache), Some(_)) => prepare_named(function, ctx.doc, cache.room()),
+                _ => prepare_named(function, ctx.doc, &Room::default()),
+            },
         }
     };
     match (ctx.tint_program_cache, function.as_reference()) {
@@ -931,10 +973,7 @@ pub(crate) fn initial_components(space: &Object, ctx: &ResolutionContext) -> Opt
         };
     }
     let arr = space.as_array()?;
-    let param = |i: usize| {
-        arr.get(i)
-            .map(|o| ctx.doc.resolve_object(o).unwrap_or_else(|_| o.clone()))
-    };
+    let param = |i: usize| arr.get(i).map(|o| resolved_or_itself(o, ctx));
     match arr.first()?.as_name()? {
         "DeviceGray" | "G" | "CalGray" | "Indexed" => Some(vec![0.0]),
         "DeviceRGB" | "RGB" | "CalRGB" => Some(vec![0.0; 3]),
@@ -942,7 +981,7 @@ pub(crate) fn initial_components(space: &Object, ctx: &ResolutionContext) -> Opt
         "Lab" => {
             let dict = param(1);
             let [amin, amax, bmin, bmax] =
-                crate::color::lab_range(dict.as_ref().and_then(Object::as_dict));
+                crate::color::lab_range(dict.as_deref().and_then(Object::as_dict));
             Some(vec![
                 0.0,
                 nearest_to_zero((amin, amax)),

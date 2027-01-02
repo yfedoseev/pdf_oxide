@@ -129,6 +129,8 @@ pub(crate) struct IccTransformCache {
             Option<Arc<CmykRetargetTransform>>,
         >,
     >,
+    /// The bytes of the transforms kept, against [`MAX_TRANSFORM_BYTES`].
+    held: Mutex<usize>,
     /// Test-support counter: every cache miss (i.e. every call that
     /// actually constructs a fresh `Transform`) increments this
     /// instance-local counter. Distinct from the global
@@ -155,7 +157,48 @@ pub(crate) struct IccTransformCache {
     pub(crate) cmyk_retarget_build_count: AtomicUsize,
 }
 
+/// The most memory the compiled transforms of a page take: about 170 CMYK profiles, or 500
+/// of RGB ones. Colours of further profiles are converted without them, which costs
+/// neither memory nor the time to compile the same ones again and again.
+const MAX_TRANSFORM_BYTES: usize = if cfg!(test) { 16 << 20 } else { 256 << 20 };
+
+/// What a compiled transform takes at most, rounded up: one from CMYK has a table of 17 steps
+/// for each of four inks, and one from RGB of 33 steps for each of three.
+const fn transform_bytes(components: u8) -> usize {
+    match components {
+        4 => 3 << 19,
+        3 => 512 << 10,
+        _ => 128 << 10,
+    }
+}
+
 impl IccTransformCache {
+    /// Takes the room of a transform from `components`; whether there was any.
+    fn take_room(&self, components: u8) -> bool {
+        let mut held = self.held.lock_or_recover();
+        let with_it = held.saturating_add(transform_bytes(components));
+        if with_it <= MAX_TRANSFORM_BYTES {
+            *held = with_it;
+            return true;
+        }
+        drop(held);
+        use crate::extractors::warnings::{push_global_warning_once, Warning, WarningCategory};
+        push_global_warning_once(MAX_TRANSFORM_BYTES as u64, || {
+            let message = format!(
+                "the colour profiles of a page take more than {MAX_TRANSFORM_BYTES} bytes \
+                 compiled; colours of further ones are converted without them"
+            );
+            log::warn!("{message}");
+            Warning {
+                category: WarningCategory::SpecViolation,
+                page: None,
+                message,
+                spec_section: Some("8.6.5.5"),
+            }
+        });
+        false
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
@@ -163,6 +206,7 @@ impl IccTransformCache {
             direct_profiles: Mutex::new(HashMap::new()),
             srgb_to_cmyk_entries: Mutex::new(HashMap::new()),
             cmyk_retarget_entries: Mutex::new(HashMap::new()),
+            held: Mutex::new(0),
             #[cfg(any(test, feature = "test-support"))]
             build_count: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -193,6 +237,9 @@ impl IccTransformCache {
         if let Some(t) = self.entries.lock_or_recover().get(&key).cloned() {
             return t;
         }
+        if !self.take_room(profile.n_components()) {
+            return Arc::new(Transform::without_profile_conversion(Arc::clone(profile), intent));
+        }
         let t = Arc::new(Transform::new_srgb_target(Arc::clone(profile), intent));
         self.entries.lock_or_recover().insert(key, Arc::clone(&t));
         #[cfg(any(test, feature = "test-support"))]
@@ -213,6 +260,9 @@ impl IccTransformCache {
         let key = (dst_profile.content_hash(), intent);
         if let Some(slot) = self.srgb_to_cmyk_entries.lock_or_recover().get(&key) {
             return slot.clone();
+        }
+        if !self.take_room(4) {
+            return None;
         }
         let built = SrgbToCmykTransform::new(Arc::clone(dst_profile), intent).map(Arc::new);
         self.srgb_to_cmyk_entries
@@ -248,6 +298,9 @@ impl IccTransformCache {
         let key = (src_key, dst_key, intent);
         if let Some(slot) = self.cmyk_retarget_entries.lock_or_recover().get(&key) {
             return slot.clone();
+        }
+        if !self.take_room(4) {
+            return None;
         }
         let built =
             CmykRetargetTransform::new(Arc::clone(src_profile), Arc::clone(dst_profile), intent)
@@ -324,6 +377,7 @@ impl IccTransformCache {
         self.direct_profiles.lock_or_recover().clear();
         self.srgb_to_cmyk_entries.lock_or_recover().clear();
         self.cmyk_retarget_entries.lock_or_recover().clear();
+        *self.held.lock_or_recover() = 0;
         #[cfg(any(test, feature = "test-support"))]
         self.build_count.store(0, Ordering::Relaxed);
         #[cfg(any(test, feature = "test-support"))]
@@ -402,12 +456,20 @@ pub(crate) struct TintProgramCache {
     >,
     /// What each indirect function gave for tints it was asked, by their bits.
     evaluated: Mutex<HashMap<(crate::object::ObjectRef, Box<[u32]>), Box<[f32]>>>,
+    /// The palettes of Indexed spaces that are streams, decoded; `None` for one that does
+    /// not read.
+    palettes: Mutex<HashMap<crate::object::ObjectRef, Option<Arc<[u8]>>>>,
+    /// What the kept functions may still take.
+    room: crate::functions::pdf_function::Room,
 }
 
 /// Most function results a [`TintProgramCache`] keeps: a page's text sets few
 /// tints, and one that steps through thousands (a gradient drawn in strips)
 /// starts again rather than grows.
 const MAX_EVALUATED_TINTS: usize = 256;
+
+/// Most palettes a [`TintProgramCache`] keeps, each of 8 KiB at most.
+const MAX_PALETTES: usize = 1024;
 
 fn tint_bits(tints: &[f32]) -> Box<[u32]> {
     tints.iter().map(|t| t.to_bits()).collect()
@@ -419,6 +481,8 @@ impl TintProgramCache {
             programs: Mutex::new(HashMap::new()),
             prepared: Mutex::new(HashMap::new()),
             evaluated: Mutex::new(HashMap::new()),
+            palettes: Mutex::new(HashMap::new()),
+            room: Default::default(),
         }
     }
 
@@ -428,6 +492,31 @@ impl TintProgramCache {
         self.programs.lock_or_recover().clear();
         self.prepared.lock_or_recover().clear();
         self.evaluated.lock_or_recover().clear();
+        self.palettes.lock_or_recover().clear();
+        self.room.empty();
+    }
+
+    /// The room for a function that is prepared to be kept here.
+    pub(crate) fn room(&self) -> &crate::functions::pdf_function::Room {
+        &self.room
+    }
+
+    /// The palette in the stream `key` refers to, read with `read` on first sight.
+    pub(crate) fn palette(
+        &self,
+        key: crate::object::ObjectRef,
+        read: impl FnOnce() -> Option<Arc<[u8]>>,
+    ) -> Option<Arc<[u8]>> {
+        if let Some(known) = self.palettes.lock_or_recover().get(&key) {
+            return known.clone();
+        }
+        let palette = read();
+        let mut kept = self.palettes.lock_or_recover();
+        if kept.len() >= MAX_PALETTES {
+            kept.clear();
+        }
+        kept.insert(key, palette.clone());
+        palette
     }
 
     /// What the function `key` refers to gave for exactly these `tints`.
@@ -466,23 +555,24 @@ impl TintProgramCache {
         p
     }
 
-    /// The compiled program for `bytes`, compiling it on first sight.
-    pub(crate) fn get_or_compile(
-        &self,
-        bytes: &[u8],
-    ) -> crate::error::Result<Arc<crate::functions::Program>> {
+    /// The compiled program for `bytes`, compiling it on first sight; `None`
+    /// when it does not compile or there is no room to keep it.
+    pub(crate) fn get_or_compile(&self, bytes: &[u8]) -> Option<Arc<crate::functions::Program>> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
         let key = hasher.finish();
         if let Some(p) = self.programs.lock_or_recover().get(&key) {
-            return Ok(Arc::clone(p));
+            return Some(Arc::clone(p));
         }
-        let program = Arc::new(crate::functions::Program::compile(bytes)?);
+        let program = Arc::new(crate::functions::Program::compile(bytes).ok()?);
+        if !self.room.take(program.heap_bytes()) {
+            return None;
+        }
         self.programs
             .lock_or_recover()
             .insert(key, Arc::clone(&program));
-        Ok(program)
+        Some(program)
     }
 }
 
@@ -492,13 +582,47 @@ impl Default for TintProgramCache {
     }
 }
 
+/// The colour spaces that names stand for where a colour is read: those of the
+/// resource dictionary in force.
+pub(crate) trait NamedSpaces {
+    fn named(&self, name: &str) -> Option<&Object>;
+}
+
+impl NamedSpaces for HashMap<String, Object> {
+    fn named(&self, name: &str) -> Option<&Object> {
+        self.get(name)
+    }
+}
+
+/// Spaces that many users share, each as the document holds it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedSpaces(HashMap<String, Arc<Object>>);
+
+impl SharedSpaces {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<(String, Arc<Object>)> for SharedSpaces {
+    fn from_iter<I: IntoIterator<Item = (String, Arc<Object>)>>(spaces: I) -> Self {
+        Self(spaces.into_iter().collect())
+    }
+}
+
+impl NamedSpaces for SharedSpaces {
+    fn named(&self, name: &str) -> Option<&Object> {
+        self.0.get(name).map(AsRef::as_ref)
+    }
+}
+
 /// Per-page (or per-Form XObject) context for the resolution pipeline.
 ///
 /// Lifetime `'a` ties the context to the operator walker's owned state.
 pub(crate) struct ResolutionContext<'a> {
     pub(crate) doc: &'a PdfDocument,
     #[allow(dead_code)] // the page's named spaces, for stages that look one up
-    pub(crate) color_spaces: &'a HashMap<String, Object>,
+    pub(crate) color_spaces: &'a dyn NamedSpaces,
     /// Document `/OutputIntents` CMYK profile, when present. Consumed by
     /// `ColorResolver` for `/DeviceCMYK` paint and for `/Separation` /
     /// `/DeviceN` resolved alternates that land in `/DeviceCMYK`.
@@ -553,7 +677,7 @@ impl<'a> ResolutionContext<'a> {
     /// `with_defaults` to populate the colour-policy fields. The bare
     /// constructor leaves them unset so unit tests that only probe the
     /// `Device*` paths don't need to thread fixture profiles through.
-    pub(crate) fn new(doc: &'a PdfDocument, color_spaces: &'a HashMap<String, Object>) -> Self {
+    pub(crate) fn new(doc: &'a PdfDocument, color_spaces: &'a dyn NamedSpaces) -> Self {
         Self {
             doc,
             color_spaces,

@@ -96,6 +96,20 @@ fn test_a_value_counts_after_an_empty_one_was_read() {
     assert_eq!(value(parser.parse_packets(&packets).unwrap()).as_deref(), Some("x"));
 }
 
+/// A parser that is used again keeps nothing of the form before, also not of a broken one.
+#[test]
+fn test_a_parser_used_again_starts_anew() {
+    let mut parser = XfaParser::new();
+    let first = r#"<template><subform name="Page1"><field name="a"/></subform></template>"#;
+    let broken = r#"<template><subform name="Page9"><field name="x"/></template>"#;
+    let second = r#"<template><subform name="Page2"><field name="b"/></subform></template>"#;
+    assert_eq!(pages_of(&parser.parse(first.as_bytes()).unwrap()), [("Page1", vec!["a"])]);
+    let _ = parser.parse(broken.as_bytes());
+    assert_eq!(pages_of(&parser.parse(second.as_bytes()).unwrap()), [("Page2", vec!["b"])]);
+    let packets = [("template".to_string(), second.as_bytes().to_vec())];
+    assert_eq!(pages_of(&parser.parse_packets(&packets).unwrap()), [("Page2", vec!["b"])]);
+}
+
 /// The outermost subform is the form, also where its name has the word in it.
 #[test]
 fn test_the_pages_of_a_form_named_after_them_are_told_apart() {

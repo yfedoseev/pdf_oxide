@@ -12,7 +12,8 @@ fn test_a_stroke_is_narrowed_by_the_transforms_largest_stretch() {
     };
     let t = Transform::from_row(1e11, 0.0, 0.0, 1e-13, 0.0, 0.0);
     assert!(device_scale(t) < 1.0, "the mean scale is small");
-    let narrowed = clamp_stroke_reach(&stroke, t).expect("a stroke this stretched is narrowed");
+    let narrowed =
+        clamp_stroke_reach(&stroke, t, 0.0).expect("a stroke this stretched is narrowed");
     let reach = stroke_reach(&narrowed) * stretch_bound(t);
     assert!(reach <= MAX_DEVICE_STROKE_REACH * 1.0001, "narrowed to the bound, got {reach}");
 }
@@ -199,4 +200,107 @@ fn a_zero_area_fill_is_a_hairline_and_a_thin_one_is_filled() {
         0,
         "an ordinary 20x20 fill is filled, not routed to the hairline"
     );
+}
+
+/// The path of one curve, `scale` times as large as one that fits a canvas of 100.
+fn curve(scale: f32) -> tiny_skia::Path {
+    let mut path = tiny_skia::PathBuilder::new();
+    path.move_to(10.0 * scale, 10.0 * scale);
+    path.cubic_to(
+        90.0 * scale,
+        10.0 * scale,
+        10.0 * scale,
+        90.0 * scale,
+        90.0 * scale,
+        90.0 * scale,
+    );
+    path.finish().expect("a curve")
+}
+
+/// A curve whose stroke is out of the reach of an `f32` is stroked as lines, no more
+/// than are bounded; any other stays as it is.
+#[test]
+fn test_a_stroke_too_large_for_curves_is_made_of_lines() {
+    let of_width = |width: f32| tiny_skia::Stroke {
+        width,
+        ..tiny_skia::Stroke::default()
+    };
+    let identity = tiny_skia::Transform::identity();
+    assert!(without_wild_curves(&curve(1.0), &of_width(3.0), identity).is_none());
+    for (path, width) in [(curve(1.0), 1e8), (curve(1e6), 1.0), (curve(1e6), 1e8)] {
+        let lines = without_wild_curves(&path, &of_width(width), identity).expect("lines");
+        assert_eq!(lines.len(), 1 + MAX_LINES_OF_CURVE as usize);
+        assert_eq!(lines.points().last(), path.points().last());
+    }
+    let mut many = tiny_skia::PathBuilder::new();
+    for _ in 0..20_000 {
+        many.push_path(&curve(1e6));
+    }
+    let many = many.finish().expect("curves");
+    let lines = without_wild_curves(&many, &of_width(1.0), identity).expect("lines");
+    assert!(lines.len() <= 20_000 + MAX_LINES_OF_CURVES as usize, "{}", lines.len());
+}
+
+/// The lines that stand for a far curve are drawn where the curve was.
+#[test]
+fn test_a_far_curve_is_drawn_as_near_one() {
+    let draw = |path: &tiny_skia::Path, transform: tiny_skia::Transform| {
+        let mut pixmap = tiny_skia::Pixmap::new(100, 100).expect("a small canvas");
+        let stroke = tiny_skia::Stroke {
+            width: 6.0,
+            ..tiny_skia::Stroke::default()
+        };
+        let paint = tiny_skia::Paint::default();
+        guarded_stroke_path(&mut pixmap, path, &paint, &stroke, transform, None, true);
+        pixmap
+    };
+    let near = draw(&curve(1.0), tiny_skia::Transform::identity());
+    let far = 65_536.0;
+    let moved = curve(1.0)
+        .transform(tiny_skia::Transform::from_translate(far, far))
+        .expect("moved");
+    let drawn = draw(&moved, tiny_skia::Transform::from_translate(-far, -far));
+    assert!(near.pixels().iter().any(|p| p.alpha() == 255));
+    let off = near.pixels().iter().zip(drawn.pixels());
+    let most = off.map(|(a, b)| a.alpha().abs_diff(b.alpha())).max();
+    // A tenth of a pixel may put an edge into the next of the four rows that a pixel is
+    // sampled in, a quarter of its 255 levels.
+    assert!(most <= Some(64), "{most:?}");
+}
+
+/// A stroke ten thousand million units wide, from a line at the edge of what is drawn or
+/// near it, covers the page under any transform, cap and join and is no error.
+#[test]
+fn test_a_stroke_wider_than_any_page_covers_it() {
+    let mut line = tiny_skia::PathBuilder::new();
+    line.move_to(100.0, 100.0);
+    line.line_to(100.0, 100_000_000.0);
+    let line = line.finish().unwrap();
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color(tiny_skia::Color::BLACK);
+    for line_cap in [
+        tiny_skia::LineCap::Butt,
+        tiny_skia::LineCap::Round,
+        tiny_skia::LineCap::Square,
+    ] {
+        for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)] {
+            let stroke = tiny_skia::Stroke {
+                width: 10_000_000_000.0,
+                miter_limit: 1.0,
+                line_cap,
+                ..tiny_skia::Stroke::default()
+            };
+            // The line crosses the page, which is 200 pixels a side.
+            let (tx, ty) = (100.0 - 100.0 * sx, 100.0 - 200.0 * sy);
+            let transform = Transform::from_row(sx, 0.0, 0.0, sy, tx, ty);
+            let mut pixmap = tiny_skia::Pixmap::new(200, 200).unwrap();
+            guarded_stroke_path(&mut pixmap, &line, &paint, &stroke, transform, None, true);
+            let inked = pixmap
+                .pixels()
+                .iter()
+                .filter(|px| px.alpha() == 255)
+                .count();
+            assert_eq!(inked, 40_000, "{line_cap:?} {sx} {sy}");
+        }
+    }
 }

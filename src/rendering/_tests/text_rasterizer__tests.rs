@@ -491,8 +491,12 @@ fn measure_tj_array_aggregates_vertical_advance() {
     use crate::content::TextElement;
 
     let font = make_vertical_test_font();
-    let mut font_cache: HashMap<String, Arc<crate::fonts::FontInfo>> = HashMap::new();
-    font_cache.insert("F1".to_string(), Arc::new(font));
+    let mut font_cache = super::super::scope::Fonts::default();
+    let named = super::super::scope::NamedFont {
+        info: Arc::new(font),
+        object: crate::object::Object::Null,
+    };
+    font_cache.hold("F1", named);
 
     let mut gs = GraphicsState::new();
     gs.font_size = 12.0;
@@ -862,4 +866,25 @@ fn test_symbolic_font_does_not_claim_to_be_sans_serif() {
 
     // No /Flags at all is no evidence, not "not serif".
     assert_eq!(serif_flag_from_flags(None), None);
+}
+
+/// A long string is shaped in pieces that end after a space, or where they are full, and
+/// hold all of it together.
+#[test]
+fn test_a_long_string_is_shaped_in_pieces() {
+    let pieces = |mut text: &str| {
+        let mut lengths = Vec::new();
+        while !text.is_empty() {
+            let piece = piece_to_shape(text);
+            lengths.push(piece.chars().count());
+            text = &text[piece.len()..];
+        }
+        lengths
+    };
+    assert_eq!(pieces("short"), [5]);
+    assert_eq!(pieces(&"é".repeat(2_500)), [1_024, 1_024, 452]);
+    assert_eq!(pieces(&"é".repeat(1_024)), [1_024]);
+    assert_eq!(pieces(&format!("{} {}", "a".repeat(700), "b".repeat(700))), [701, 700]);
+    // A space in the first half would leave a piece too short.
+    assert_eq!(pieces(&format!("{} {}", "a".repeat(100), "b".repeat(1_000))), [1_024, 77]);
 }

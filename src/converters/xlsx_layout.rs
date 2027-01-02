@@ -18,6 +18,7 @@
 //!   XLSX" view.
 //! - One worksheet per PDF page.
 
+use super::office_export::{drop_turned_spans, xml_text, Picture, Pictures};
 use crate::error::{Error, Result};
 use office_oxide::xlsx::write::{PageSetup, XlsxWriter};
 
@@ -38,13 +39,14 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         return Err(Error::InvalidOperation("PDF has zero pages".into()));
     }
 
-    let lookups = doc.page_font_face_lookups().unwrap_or_default();
+    let lookups = doc.font_faces_of_pages().unwrap_or_default();
+    let pictures = Pictures::of(doc);
 
     let mut writer = XlsxWriter::new();
 
     if let Ok(fonts) = doc.extract_embedded_fonts() {
         for (name, data) in fonts {
-            writer.embed_font(name, data);
+            writer.embed_font(xml_text(&name), data);
         }
     }
 
@@ -56,22 +58,7 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // Drop rotated text (page-edge watermarks, rotated table
         // headers). Mirrors the filter in `pdf_to_ir`.
         if let Ok(chars) = doc.extract_visible_chars(page_idx) {
-            let chars_horizontal_dominant = if chars.is_empty() {
-                true
-            } else {
-                let horiz = chars
-                    .iter()
-                    .filter(|c| c.rotation_degrees.abs() < 5.0)
-                    .count();
-                horiz * 4 >= chars.len() * 3
-            };
-            spans.retain(|s| {
-                !crate::converters::pdf_to_ir::span_overlaps_rotated_chars(
-                    s,
-                    &chars,
-                    chars_horizontal_dominant,
-                )
-            });
+            drop_turned_spans(&mut spans, &chars);
         }
         // Detect music-notation regions; suppress spans whose centre
         // lies inside one. See `docx_layout.rs` for rationale.
@@ -79,9 +66,10 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
             crate::converters::music_region_finder::find_music_regions(doc, page_idx);
         if !music_regions.is_empty() {
             spans.retain(|s| {
-                !music_regions
-                    .iter()
-                    .any(|r| r.contains_point(&s.bbox.center()))
+                !crate::converters::music_region_finder::in_music_region(
+                    &music_regions,
+                    &s.bbox.center(),
+                )
             });
         }
         crate::converters::merge_hyphenated_spans(&mut spans);
@@ -148,7 +136,8 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
                 }
             }
 
-            let trimmed_joined = joined.trim_matches('\u{0000}');
+            let joined = xml_text(&joined);
+            let trimmed_joined = &*joined;
             if trimmed_joined.is_empty() {
                 continue;
             }
@@ -168,14 +157,14 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
 
             let raw_font = style.font_name.as_str();
             let resolved: String = if let Some(real) = font_lookup.get(raw_font) {
-                real.clone()
+                xml_text(real).into_owned()
             } else {
                 let stripped = raw_font
                     .split_once('+')
                     .map(|(_, rest)| rest)
                     .unwrap_or(raw_font);
                 if !stripped.is_empty() && stripped.chars().any(char::is_alphabetic) {
-                    stripped.to_string()
+                    xml_text(stripped).into_owned()
                 } else if style.is_monospace {
                     "Courier New".to_string()
                 } else {
@@ -212,16 +201,8 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // Per-page images at bbox. Track raster bboxes (PDF y-up)
         // so the Form-XObject pass below can skip duplicates.
         let mut existing_rects_pdf: Vec<(f32, f32, f32, f32)> = Vec::new();
-        if let Ok(imgs) = doc.extract_images(page_idx) {
-            for img in imgs {
-                let bbox = match img.bbox() {
-                    Some(b) => *b,
-                    None => continue,
-                };
-                let png = match img.to_png_bytes() {
-                    Ok(b) if !b.is_empty() => b,
-                    _ => continue,
-                };
+        {
+            for Picture { bbox, png, .. } in pictures.images_on(page_idx) {
                 let x_pt = bbox.x.max(0.0).min(page_w_pt);
                 let y_top_pt = (page_h_pt - bbox.y - bbox.height).max(0.0);
                 let y_top_pt = y_top_pt.min(page_h_pt);
@@ -245,12 +226,7 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
         // `pptx_layout`.
         #[cfg(feature = "rendering")]
         {
-            let regions = crate::converters::form_xobject_finder::rasterize_form_and_inline_regions(
-                doc,
-                page_idx,
-                page_h_pt,
-                &existing_rects_pdf,
-            );
+            let regions = pictures.regions_on(page_idx, page_h_pt, &existing_rects_pdf);
             for ((x_pdf, y_pdf, w, h), png) in regions {
                 let x_pt = x_pdf.max(0.0).min(page_w_pt);
                 let y_top_pt = (page_h_pt - y_pdf - h).max(0.0).min(page_h_pt);
@@ -277,6 +253,9 @@ pub fn to_xlsx_bytes_layout(doc: &crate::document::PdfDocument) -> Result<Vec<u8
                 doc, page_idx, page_h_pt,
             );
             for ((x_pdf, y_pdf, w, h), png) in regions {
+                if !pictures.has_room_for(&png, page_idx) {
+                    break;
+                }
                 let x_pt = x_pdf.max(0.0).min(page_w_pt);
                 let y_top_pt = (page_h_pt - y_pdf - h).max(0.0).min(page_h_pt);
                 let w_pt = w.max(1.0);

@@ -7,6 +7,8 @@
 
 pub(crate) mod ext_gstate;
 pub mod graphics_state;
+pub(crate) mod isolation;
+mod matrix_stack;
 pub mod operators;
 pub mod parser;
 

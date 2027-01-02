@@ -251,6 +251,36 @@ impl SharedByteBudget {
     }
 }
 
+/// Bytes counted against a [`SharedByteBudget`] for as long as this lives.
+#[derive(Debug)]
+pub(crate) struct HeldBytes {
+    budget: Arc<SharedByteBudget>,
+    bytes: usize,
+}
+
+impl HeldBytes {
+    pub(crate) fn of(budget: &Arc<SharedByteBudget>, bytes: usize) -> Self {
+        budget.charge(bytes);
+        Self {
+            budget: Arc::clone(budget),
+            bytes,
+        }
+    }
+}
+
+/// A copy of what is counted is counted as well.
+impl Clone for HeldBytes {
+    fn clone(&self) -> Self {
+        Self::of(&self.budget, self.bytes)
+    }
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
 /// Entry-count-bounded cache with LRU-style eviction.
 ///
 /// Used for caches where estimating per-entry byte size is impractical
@@ -405,6 +435,11 @@ impl<K: Eq + std::hash::Hash + Copy, V> BoundedEntryCache<K, V> {
     /// Bytes retained by the values, as the sizer estimates them.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Whether a value of `bytes` can be added with nothing pushed out.
+    pub(crate) fn has_room_for(&self, bytes: usize) -> bool {
+        self.map.len() < self.max_entries && self.bytes.saturating_add(bytes) <= self.max_bytes
     }
 
     /// Mark `key` used now: queue it at the newest generation.

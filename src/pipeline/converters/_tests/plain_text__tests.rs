@@ -9,6 +9,7 @@ fn make_span(text: &str, x: f32, y: f32) -> OrderedTextSpan {
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -236,6 +237,7 @@ fn make_span_with_width(text: &str, x: f32, y: f32, width: f32) -> OrderedTextSp
             provenance: None,
             snap_shift: 0.0,
             drawn_parts: Vec::new(),
+            past_pen: Vec::new(),
             text_rise: 0.0,
             artifact_type: None,
             text: text.to_string(),
@@ -1048,4 +1050,53 @@ fn plain_text_omits_all_isolation_markers() {
             result
         );
     }
+}
+
+/// The row of a run is the first begun whose height is near its own, as a look at each of
+/// them in turn finds it.
+#[test]
+fn test_the_first_row_near_a_height_is_found() {
+    let mut state = 7_u32;
+    let mut next = |below: u32| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) % below
+    };
+    for count in [1, 2, 3, 7, 200] {
+        let heights: Vec<f32> = (0..count)
+            .map(|_| match next(20) {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                _ => next(300) as f32 / 4.0 - 20.0,
+            })
+            .collect();
+        let mut rows = FirstRow::among(heights.clone());
+        let mut begun: Vec<f32> = Vec::new();
+        for height in heights {
+            for reach in [0.5, 2.0, 30.0, 1e9] {
+                let expected = begun.iter().position(|row| (row - height).abs() < reach);
+                assert_eq!(rows.nearer_than(reach, height), expected, "{height} {reach} {begun:?}");
+            }
+            rows.add(begun.len(), height);
+            begun.push(height);
+        }
+    }
+}
+
+/// A page on which each run has a row of its own is put in order in linear time.
+#[test]
+fn test_very_many_rows_are_told_apart_in_linear_time() {
+    const ROWS: usize = 100_000;
+    let spans: Vec<OrderedTextSpan> = (0..ROWS)
+        .map(|row| make_span("a", 10.0, row as f32 * 14.0))
+        .collect();
+    let mut sorted: Vec<&OrderedTextSpan> = spans.iter().collect();
+    let start = crate::test_clock::thread_cpu();
+    PlainTextConverter::merge_same_y_across_groups(&mut sorted, &Default::default());
+    let taken = crate::test_clock::thread_cpu().saturating_sub(start);
+    assert!(sorted
+        .iter()
+        .rev()
+        .zip(&spans)
+        .all(|(a, b)| a.span.bbox.y == b.span.bbox.y));
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
 }

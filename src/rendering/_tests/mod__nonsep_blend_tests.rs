@@ -11,6 +11,7 @@ fn test_paint_with_nonsep_blend_composes_the_scratch_by_the_mode() {
     let mode = pdf_blend_mode_is_nonseparable("Hue").expect("Hue is non-separable");
     paint_with_nonsep_blend(&mut dest, mode, |scratch| {
         scratch.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        page_buffers::ALL_ROWS
     });
     let p = &dest.data()[..3];
     assert!((35..=75).contains(&p[0]) && (35..=75).contains(&p[1]) && p[2] >= 230, "{p:?}");

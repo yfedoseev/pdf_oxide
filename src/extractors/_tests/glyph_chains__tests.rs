@@ -90,3 +90,14 @@ fn test_glyphs_that_leave_the_line_start_another_run() {
     join_rotated_glyph_chains(&mut spans);
     assert_eq!(texts(&spans), ["ab", "c"]);
 }
+
+/// A glyph the pen went back over after it was drawn keeps its box in the run it joins.
+#[test]
+fn test_the_boxes_past_the_pen_of_joined_glyphs_are_kept() {
+    let mut spans = label("345", 100.0, 100.0, 30.0, 30.0);
+    let past = Rect::new(106.9, 104.0, 4.0, 8.0);
+    spans[2].past_pen = vec![past];
+    join_rotated_glyph_chains(&mut spans);
+    assert_eq!(texts(&spans), ["345"]);
+    assert_eq!(spans[0].past_pen, [past]);
+}

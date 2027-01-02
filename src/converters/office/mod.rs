@@ -13,10 +13,14 @@ use crate::writer::{
 use office_oxide::ir::{
     CodeBlock, DocumentIR, Element, Heading, Image, ImagePositioning, InlineContent, List,
     ListStyle as IrListStyle, Paragraph, ParagraphAlignment, Section, SectionBreakType, Shape,
-    ShapeGeom, Table as IrTable, TextBox, TextSpan,
+    ShapeGeom, Table as IrTable, TableCell, TextBox, TextSpan,
 };
-use office_oxide::{Document, DocumentFormat};
+use office_oxide::DocumentFormat;
 use std::path::Path;
+
+mod conversion;
+
+use conversion::{most_pages, place_picture, register_fonts};
 
 // ── Office unit conversions ───────────────────────────────────────────────────
 //
@@ -163,21 +167,20 @@ impl OfficeConverter {
     /// Embedded font programs under `word/fonts/` are not yet plumbed
     /// into the IR renderer; that's tracked separately.
     pub fn convert_docx_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        let cursor = std::io::Cursor::new(bytes.to_vec());
-        let doc = Document::from_reader(cursor, DocumentFormat::Docx)
-            .map_err(|e| Error::InvalidOperation(format!("DOCX parse: {e}")))?;
+        let doc = conversion::open(bytes, DocumentFormat::Docx)?;
         let mut extra_fonts: Vec<(String, Vec<u8>)> = doc
             .as_docx()
             .map(|d| d.embedded_fonts.clone())
             .unwrap_or_default();
 
         let ir = doc.to_ir();
+        drop(doc);
         let _ = maybe_load_unicode_fallback(&ir, &mut extra_fonts);
         let _ = maybe_load_cjk_fallback(&ir, &mut extra_fonts);
         if has_positional_layout(&ir) {
-            return render_positional_ir(&ir, &self.config, &extra_fonts);
+            return render_positional_ir(&ir, &self.config, &extra_fonts, most_pages(bytes.len()));
         }
-        ir_to_pdf_bytes(&ir, &self.config, &extra_fonts)
+        ir_to_pdf_bytes(&ir, &self.config, &extra_fonts, most_pages(bytes.len()))
     }
 
     /// Convert an XLSX file to PDF bytes.
@@ -194,17 +197,16 @@ impl OfficeConverter {
     /// like body text and honour their per-cell font sizes; genuine
     /// grids stay as tables and go through `render_table`.
     pub fn convert_xlsx_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        let cursor = std::io::Cursor::new(bytes.to_vec());
-        let doc = Document::from_reader(cursor, DocumentFormat::Xlsx)
-            .map_err(|e| Error::InvalidOperation(format!("XLSX parse: {e}")))?;
+        let doc = conversion::open(bytes, DocumentFormat::Xlsx)?;
         let mut extra_fonts: Vec<(String, Vec<u8>)> = doc
             .as_xlsx()
             .map(|d| d.embedded_fonts.clone())
             .unwrap_or_default();
         let ir = doc.to_ir();
+        drop(doc);
         let _ = maybe_load_unicode_fallback(&ir, &mut extra_fonts);
         let _ = maybe_load_cjk_fallback(&ir, &mut extra_fonts);
-        ir_to_pdf_bytes(&ir, &self.config, &extra_fonts)
+        ir_to_pdf_bytes(&ir, &self.config, &extra_fonts, most_pages(bytes.len()))
     }
 
     /// Convert a PPTX file to PDF bytes.
@@ -222,14 +224,13 @@ impl OfficeConverter {
     /// by `PdfDocument::to_pptx_bytes`) are registered with the
     /// renderer so the original typeface is preserved.
     pub fn convert_pptx_bytes(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        let cursor = std::io::Cursor::new(bytes.to_vec());
-        let doc = Document::from_reader(cursor, DocumentFormat::Pptx)
-            .map_err(|e| Error::InvalidOperation(format!("PPTX parse: {e}")))?;
+        let doc = conversion::open(bytes, DocumentFormat::Pptx)?;
         let mut extra_fonts: Vec<(String, Vec<u8>)> = doc
             .as_pptx()
             .map(|d| d.embedded_fonts.clone())
             .unwrap_or_default();
         let ir = doc.to_ir();
+        drop(doc);
         let _ = maybe_load_unicode_fallback(&ir, &mut extra_fonts);
         let _ = maybe_load_cjk_fallback(&ir, &mut extra_fonts);
         // Slides are inherently positional. When the IR carries shape
@@ -239,9 +240,14 @@ impl OfficeConverter {
         // rectangle. Falls back to flow rendering only when no
         // positional metadata survived parsing.
         if pptx_has_positional(&ir) {
-            return render_pptx_positional(&ir, &self.config, &extra_fonts);
+            return render_pptx_positional(
+                &ir,
+                &self.config,
+                &extra_fonts,
+                most_pages(bytes.len()),
+            );
         }
-        ir_to_pdf_bytes(&ir, &self.config, &extra_fonts)
+        ir_to_pdf_bytes(&ir, &self.config, &extra_fonts, most_pages(bytes.len()))
     }
 
     /// Auto-detect format and convert to PDF.
@@ -257,10 +263,8 @@ impl OfficeConverter {
             "doc" => {
                 let bytes =
                     std::fs::read(&path).map_err(|e| Error::InvalidOperation(e.to_string()))?;
-                let cursor = std::io::Cursor::new(bytes);
-                let doc = Document::from_reader(cursor, DocumentFormat::Doc)
-                    .map_err(|e| Error::InvalidOperation(format!("DOC parse: {e}")))?;
-                ir_to_pdf_bytes(&doc.to_ir(), &self.config, &[])
+                let doc = conversion::open(&bytes, DocumentFormat::Doc)?;
+                ir_to_pdf_bytes(&doc.to_ir(), &self.config, &[], most_pages(bytes.len()))
             },
             "xlsx" | "xls" => self.convert_xlsx(path),
             "pptx" | "ppt" => self.convert_pptx(path),
@@ -321,41 +325,13 @@ fn render_positional_ir(
     ir: &DocumentIR,
     config: &OfficeConfig,
     extra_fonts: &[(String, Vec<u8>)],
+    max_pages: usize,
 ) -> Result<Vec<u8>> {
-    use crate::writer::{DocumentBuilder, EmbeddedFont, PageSize};
-
-    let mut builder = DocumentBuilder::new().compress_streams(true);
-    let mut registered: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    // Register embedded fonts so positioned text can resolve them by
-    // name. Skip fonts that:
-    //   - fail to parse (corrupt or non-TrueType program — Type 1
-    //     PostScript fonts from arxiv-style LaTeX PDFs)
-    //   - parse but lack a usable Unicode→GID cmap (CID-encoded
-    //     subsets from re-embedded PDF font programs); registering
-    //     them would route every glyph through GID 0 (.notdef) and
-    //     make text invisible. Falling through here lets text emission
-    //     pick the base 14 by name (or substitute Helvetica) so glyphs
-    //     still render — wrong typeface but readable, which beats
-    //     missing-glyph boxes.
-    for (name, data) in extra_fonts {
-        match EmbeddedFont::from_data(Some(name.clone()), data.clone()) {
-            Ok(font) if font.has_usable_unicode_cmap() => {
-                builder = builder.register_embedded_font(name.clone(), font);
-                registered.insert(name.clone());
-            },
-            Ok(_) => {
-                eprintln!(
-                    "  [font] skipped {} ({} bytes): no Unicode cmap (CID-only subset)",
-                    name,
-                    data.len()
-                );
-            },
-            Err(e) => {
-                eprintln!("  [font] register failed: {} ({} bytes): {}", name, data.len(), e);
-            },
-        }
-    }
+    let builder = DocumentBuilder::new()
+        .compress_streams(true)
+        .max_pages(max_pages);
+    // Positioned text finds the embedded fonts by name.
+    let (mut builder, registered) = register_fonts(builder, extra_fonts);
     let unicode_fallback =
         if registered.contains(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME) {
             Some(crate::fonts::unicode_fallback::UNICODE_FALLBACK_NAME.to_string())
@@ -459,8 +435,7 @@ fn render_positional_ir(
                                 // DOCX top-left → PDF bottom-left baseline.
                                 let y_top_pt = f.y_emu as f32 / EMU_PER_PT;
                                 let y_pt = page_h_pt - y_top_pt - h_im;
-                                page = page
-                                    .image_from_bytes(data, Rect::new(x_pt, y_pt, w_pt, h_im))
+                                page = place_picture(page, data, Rect::new(x_pt, y_pt, w_pt, h_im))
                                     .map_err(|e| {
                                         Error::InvalidOperation(format!("image float: {e}"))
                                     })?;
@@ -619,41 +594,19 @@ fn landscape(size: PageSize) -> PageSize {
 /// instrumentation use only — lets in-tree tools render an IR
 /// straight to PDF, bypassing the PPTX hop.
 pub fn ir_to_pdf_bytes_pub(ir: &DocumentIR, config: &OfficeConfig) -> Result<Vec<u8>> {
-    ir_to_pdf_bytes(ir, config, &[])
+    ir_to_pdf_bytes(ir, config, &[], usize::MAX)
 }
 
 fn ir_to_pdf_bytes(
     ir: &DocumentIR,
     config: &OfficeConfig,
     extra_fonts: &[(String, Vec<u8>)],
+    max_pages: usize,
 ) -> Result<Vec<u8>> {
-    use crate::writer::EmbeddedFont;
-    let mut doc = DocumentBuilder::new().compress_streams(true);
-    let mut registered: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    // Register embedded source-PDF fonts so flow-mode rendering can
-    // resolve face names back to the original typeface program.
-    // Same Unicode-cmap guard as `render_positional_ir` — registering
-    // a CID-only subset routes every glyph through GID 0 and makes
-    // text invisible.
-    for (name, data) in extra_fonts {
-        match EmbeddedFont::from_data(Some(name.clone()), data.clone()) {
-            Ok(font) if font.has_usable_unicode_cmap() => {
-                doc = doc.register_embedded_font(name.clone(), font);
-                registered.insert(name.clone());
-            },
-            Ok(_) => {
-                eprintln!(
-                    "  [font] skipped {} ({} bytes): no Unicode cmap (CID-only subset)",
-                    name,
-                    data.len()
-                );
-            },
-            Err(e) => {
-                eprintln!("  [font] register failed: {} ({} bytes): {}", name, data.len(), e);
-            },
-        }
-    }
+    let doc = DocumentBuilder::new()
+        .compress_streams(true)
+        .max_pages(max_pages);
+    let (mut doc, registered) = register_fonts(doc, extra_fonts);
 
     if let Some(ref t) = ir.metadata.title {
         doc = doc.title(t);
@@ -1007,7 +960,7 @@ fn render_section_columned<'a>(
                             cursor_y = usable_top;
                         }
                         let rect = Rect::new(column_x(cur_col), cursor_y - draw_h, draw_w, draw_h);
-                        page = page.image_from_bytes(data, rect).map_err(|e| {
+                        page = place_picture(page, data, rect).map_err(|e| {
                             Error::InvalidOperation(format!("image_from_bytes (column flow): {e}"))
                         })?;
                         cursor_y -= draw_h + 4.0;
@@ -1347,6 +1300,9 @@ fn resolve_font_name(source_name: &str) -> String {
     if let Some(b14) = map_to_base14(source_name) {
         return b14.to_string();
     }
+    if source_name.len() > conversion::MAX_FACE_NAME_BYTES {
+        return "Helvetica".to_string();
+    }
     source_name.to_string()
 }
 
@@ -1392,11 +1348,17 @@ fn with_registered_fonts_full<R>(
     // it unwinds. Cleared by hand, a caught panic left this conversion's
     // fonts installed for the next one, and a nested scope cleared the
     // outer one's instead of restoring it.
-    type Previous = (Option<std::collections::HashSet<String>>, Option<String>, Option<String>);
+    type Previous = (
+        Option<std::collections::HashSet<String>>,
+        Option<String>,
+        Option<String>,
+        conversion::Drawn,
+    );
     struct Restore(Option<Previous>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some((fonts, unicode, cjk)) = self.0.take() {
+            if let Some((fonts, unicode, cjk, drawn)) = self.0.take() {
+                conversion::DRAWN.with(|cell| cell.replace(drawn));
                 REGISTERED_FONTS.with(|cell| cell.replace(fonts));
                 UNICODE_FALLBACK_FONT.with(|cell| cell.replace(unicode));
                 UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(cjk));
@@ -1407,6 +1369,7 @@ fn with_registered_fonts_full<R>(
         REGISTERED_FONTS.with(|cell| cell.replace(Some(set))),
         UNICODE_FALLBACK_FONT.with(|cell| cell.replace(unicode_fallback)),
         UNICODE_FALLBACK_CJK_FONT.with(|cell| cell.replace(cjk_fallback)),
+        conversion::DRAWN.with(|cell| cell.take()),
     )));
     body()
 }
@@ -1823,7 +1786,7 @@ fn render_table_chunk<'a>(
         let actual = resolve_col_idx(i);
         let mut name = header_row
             .and_then(|r| r.cells.get(actual))
-            .map(|c| elements_to_text(&c.content))
+            .map(cell_text)
             .unwrap_or_else(|| format!("Col {}", actual + 1));
         // Same trailing-space trick as for body cells: ensures the PDF
         // text extractor sees a word boundary between adjacent header cells.
@@ -1835,28 +1798,20 @@ fn render_table_chunk<'a>(
 
     let mut st = page.streaming_table(cfg);
 
-    const MAX_CELL_CHARS: usize = 500;
     let body_rows = if has_header {
         &t.rows[1..]
     } else {
         &t.rows[..]
     };
     for row in body_rows {
+        // On a page of further columns, a row with none of them is its key alone.
+        if repeat_first_col && row.cells.len() <= col_start {
+            continue;
+        }
         let cells: Vec<String> = (0..chunk_n)
             .map(|i| {
                 let actual = resolve_col_idx(i);
-                let text = row
-                    .cells
-                    .get(actual)
-                    .map(|c| elements_to_text(&c.content))
-                    .unwrap_or_default();
-                let mut t = if text.len() > MAX_CELL_CHARS {
-                    let mut s = text.chars().take(MAX_CELL_CHARS).collect::<String>();
-                    s.push('…');
-                    s
-                } else {
-                    text
-                };
+                let mut t = row.cells.get(actual).map(cell_text).unwrap_or_default();
                 // Trailing space guarantees the PDF text extractor sees a
                 // word boundary between adjacent cells. Without this, two
                 // cells like "2021-01-01" and "15" come out as
@@ -1877,6 +1832,20 @@ fn render_table_chunk<'a>(
     }
 
     st.finish()
+}
+
+/// The text of a table's cell, as far as it is shown. A heading is held to the same
+/// length as any cell: it is drawn again on each page of the table.
+fn cell_text(cell: &TableCell) -> String {
+    const MAX_CELL_CHARS: usize = 500;
+    let mut text = elements_to_text(&cell.content);
+    if text.len() > MAX_CELL_CHARS {
+        if let Some((end, _)) = text.char_indices().nth(MAX_CELL_CHARS) {
+            text.truncate(end);
+        }
+        text.push('…');
+    }
+    text
 }
 
 fn render_image<'a>(
@@ -1914,8 +1883,7 @@ fn render_image<'a>(
         let h_pt = (f.height_emu as f32 / EMU_PER_PT).max(height_pt);
         let pdf_y_bottom = (page_h - y_top_pt - h_pt).max(0.0);
         let rect = Rect::new(x_pt, pdf_y_bottom, w_pt, h_pt);
-        return page
-            .image_from_bytes(data, rect)
+        return place_picture(page, data, rect)
             .map_err(|e| Error::InvalidOperation(format!("floating image: {e}")));
     }
 
@@ -1923,8 +1891,7 @@ fn render_image<'a>(
     let y = page.cursor_y() - height_pt;
     let rect = Rect::new(x, y, width_pt, height_pt);
 
-    let page = page
-        .image_from_bytes(data, rect)
+    let page = place_picture(page, data, rect)
         .map_err(|e| Error::InvalidOperation(format!("image embed: {e}")))?;
 
     Ok(page)
@@ -1968,8 +1935,7 @@ fn render_text_box<'a>(
         if let [Element::Image(img)] = tb.content.as_slice() {
             if let Some(ref data) = img.data {
                 if !data.is_empty() {
-                    return page
-                        .image_from_bytes(data, rect)
+                    return place_picture(page, data, rect)
                         .map_err(|e| Error::InvalidOperation(format!("textbox image: {e}")));
                 }
             }
@@ -2149,10 +2115,11 @@ fn render_pptx_positional(
     ir: &DocumentIR,
     config: &OfficeConfig,
     extra_fonts: &[(String, Vec<u8>)],
+    max_pages: usize,
 ) -> Result<Vec<u8>> {
-    use crate::writer::EmbeddedFont;
-
-    let mut builder = DocumentBuilder::new().compress_streams(true);
+    let mut builder = DocumentBuilder::new()
+        .compress_streams(true)
+        .max_pages(max_pages);
 
     if let Some(ref t) = ir.metadata.title {
         builder = builder.title(t);
@@ -2161,21 +2128,7 @@ fn render_pptx_positional(
         builder = builder.author(a);
     }
 
-    // Same Unicode-cmap guard the other rendering paths use:
-    // CID-only subsets registered here would route every text run
-    // through GID 0 (.notdef) — invisible glyphs across whole
-    // slide bodies. Falling through gives base 14 with proper
-    // glyphs (wrong typeface but readable).
-    let mut registered: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (name, data) in extra_fonts {
-        match EmbeddedFont::from_data(Some(name.clone()), data.clone()) {
-            Ok(font) if font.has_usable_unicode_cmap() => {
-                builder = builder.register_embedded_font(name.clone(), font);
-                registered.insert(name.clone());
-            },
-            _ => {},
-        }
-    }
+    let (mut builder, registered) = register_fonts(builder, extra_fonts);
 
     let default_page = {
         let (w, h) = config.page_size.dimensions();
@@ -2665,13 +2618,7 @@ fn render_pptx_textbox_content<'a>(
                 if let Some(ref data) = img.data {
                     if !data.is_empty() {
                         let rect = Rect::new(x_pt, y_pt, w_pt, h_pt);
-                        // image_from_bytes consumes `page` and returns
-                        // Result; on error there's no recoverable
-                        // builder, so unwrap_or_else falls back to a
-                        // fresh page-positioned no-op via re-entering
-                        // the loop with content fully consumed.
-                        page = page
-                            .image_from_bytes(data, rect)
+                        page = place_picture(page, data, rect)
                             .map_err(|e| Error::InvalidOperation(format!("pptx picture: {e}")))?;
                     }
                 }

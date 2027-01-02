@@ -141,6 +141,7 @@ impl PdfSigner {
         use der::oid::db::rfc5912::ID_SHA_1;
         use rsa::Pkcs1v15Sign;
         use sha1::{Digest, Sha1};
+        Self::ensure_may_sign_with(DigestAlgorithm::Sha1)?;
         let key = self.rsa_signing_key()?;
         let prefix = super::crypto::digest_info_prefix(ID_SHA_1)
             .ok_or_else(|| Error::InvalidPdf("no DigestInfo prefix for SHA-1".into()))?;
@@ -150,6 +151,21 @@ impl PdfSigner {
             .sign(Pkcs1v15Sign::new_unprefixed(), &digest_info)
             .map_err(|e| Error::InvalidPdf(format!("RSA signing failed: {e}")))?;
         Ok(der_octet_string(&signature))
+    }
+
+    /// Fails when the active crypto policy denies a new PKCS#1 v1.5 signature
+    /// over `digest`.
+    #[cfg(feature = "signatures")]
+    fn ensure_may_sign_with(digest: DigestAlgorithm) -> Result<()> {
+        use crate::crypto::{ensure_allowed, AlgorithmId, AlgorithmUse};
+        let (hash, scheme) = match digest {
+            DigestAlgorithm::Sha1 => (AlgorithmId::HashSha1, AlgorithmId::SigRsaPkcs1v15Sha1),
+            DigestAlgorithm::Sha256 => (AlgorithmId::HashSha256, AlgorithmId::SigRsaPkcs1v15Sha256),
+            DigestAlgorithm::Sha384 => (AlgorithmId::HashSha384, AlgorithmId::SigRsaPkcs1v15Sha384),
+            DigestAlgorithm::Sha512 => (AlgorithmId::HashSha512, AlgorithmId::SigRsaPkcs1v15Sha512),
+        };
+        ensure_allowed(hash, AlgorithmUse::Write)?;
+        ensure_allowed(scheme, AlgorithmUse::Write)
     }
 
     /// The signer's RSA private key (PKCS#8, else PKCS#1), refused when the
@@ -287,6 +303,7 @@ impl PdfSigner {
         } else {
             self.options.digest_algorithm
         };
+        Self::ensure_may_sign_with(algorithm)?;
         let content: &[u8] = encapsulated.as_deref().unwrap_or(signed_bytes);
         let (digest_oid_bytes, digest_oid, message_digest): (&[u8], _, Vec<u8>) = match algorithm {
             DigestAlgorithm::Sha1 => (OID_SHA1, ID_SHA_1, Sha1::digest(content).to_vec()),

@@ -13,29 +13,41 @@
     clippy::ptr_arg
 )]
 
+use crate::cache::MutexExt;
 use crate::content::graphics_state::{GraphicsState, GraphicsStateStack, Matrix};
 use crate::content::operators::Operator;
 use crate::content::parser::parse_content_stream;
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
+use crate::functions::pdf_function::Room;
 use crate::object::{Object, ObjectRef};
+use crate::rendering::clip_stack::{product_rounded, ClipStack};
 use crate::rendering::ext_gstate::{parse_ext_g_state_inner, ParsedExtGState};
+use crate::rendering::mesh_shading::{MeshBudget, ShadingFunction};
+use crate::rendering::page_buffers::{
+    both_rows, clear_mask, clear_pixmap, give_back_mask, give_back_pixmap, rows_of_fill,
+    rows_of_stroke, rows_on_page, Backdrop, DeviceRows, PageBuffersScope, ALL_ROWS, NO_ROWS,
+};
 use crate::rendering::path_rasterizer::PathRasterizer;
+use crate::rendering::repeated_images::{ImageReads, PreparedFrom, PreparedImage, PreparedImages};
 use crate::rendering::resolution::{
     DeviceColor, IccTransformCache, LogicalColor, PaintIntent, PaintKind, PaintSide,
     ResolutionContext, ResolutionPipeline, ResolvedColor, TintProgramCache,
 };
+use crate::rendering::scope::{
+    holder_of_resources, ColorSpaces, Fonts, NamedFont, NamedFonts, ReadTables,
+};
 use crate::rendering::sidecar::{
     self as sidecar_mod, page_declares_transparency_or_overprint, CmykSidecar,
 };
-use crate::rendering::text_rasterizer::{rows_inked_by, TextRasterizer};
+use crate::rendering::text_rasterizer::{rows_inked_by, rows_to_be_inked_by, TextRasterizer};
 use crate::rendering::{
     device_bounds_rasterizable, guarded_fill_path, guarded_mask_fill_path, guarded_stroke_path,
 };
 
-use crate::fonts::FontInfo;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
 use tiny_skia::{Color, PathBuilder, Pixmap, PixmapPaint, Transform};
 
 /// Which path-paint side(s) [`PageRenderer::pipeline_resolve_paint_gs`]
@@ -489,14 +501,8 @@ struct DecodedImage {
 /// image and the size it is drawn at.
 struct KeptImage {
     intent: crate::color::RenderingIntent,
-    color_spaces: Arc<HashMap<String, Object>>,
+    color_spaces: ColorSpaces,
     image: Arc<DecodedImage>,
-}
-
-/// Whether two contexts have the same colour spaces, without comparing them
-/// one by one when both hold the same map.
-fn same_spaces(a: &Arc<HashMap<String, Object>>, b: &Arc<HashMap<String, Object>>) -> bool {
-    Arc::ptr_eq(a, b) || a == b
 }
 
 /// The decoded image bytes one page keeps. Past it an image is decoded
@@ -512,9 +518,9 @@ struct KeptSoftMask {
     ctm_at_gs: crate::content::graphics_state::Matrix,
     base_transform: Transform,
     size: (u32, u32),
-    color_spaces: Arc<HashMap<String, Object>>,
+    color_spaces: ColorSpaces,
     /// The fonts the group read, by name, as the renderer held them.
-    fonts: HashMap<String, Arc<FontInfo>>,
+    fonts: NamedFonts,
     /// The resources of the paint the mask was rendered for, when its group
     /// has none of its own and reads those instead.
     fallback_resources: Option<Object>,
@@ -544,6 +550,18 @@ const MAX_CACHED_FORM_OPERATORS: usize = 1_000_000;
 /// again each time it is drawn, as before the cache.
 const MAX_CACHED_FORM_BYTES: usize = 64 * 1024 * 1024;
 
+/// What preparing the shading functions written in place may come to for a page.
+const MAX_IN_PLACE_BYTES: usize = 1 << 30;
+
+/// The object that is the function of a shading or the state of a pattern, or else the
+/// nearest that holds it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Holder {
+    Itself(ObjectRef),
+    Shading(ObjectRef),
+    Pattern(ObjectRef),
+}
+
 /// Page renderer that converts PDF pages to raster images.
 pub struct PageRenderer {
     options: RenderOptions,
@@ -553,14 +571,13 @@ pub struct PageRenderer {
     path_rasterizer: PathRasterizer,
     text_rasterizer: TextRasterizer,
     /// Font cache (name -> FontInfo) for current context
-    fonts: HashMap<String, Arc<FontInfo>>,
-    /// The objects of the fonts held in `fonts` under a name no resource has
-    /// ([`font_object_key`]).
-    keyed_fonts: HashMap<String, ObjectRef>,
+    fonts: Fonts,
+    /// The resource dictionaries read for the page.
+    tables: ReadTables,
     /// Color space cache (name -> Object) for current context. Shared with
     /// what the page keeps under it (images, soft masks, saved contexts) and
     /// copied only when a form's resources change it.
-    color_spaces: Arc<HashMap<String, Object>>,
+    color_spaces: ColorSpaces,
     /// Snapshot of `options.excluded_layers` wrapped in an `Arc` so that every
     /// recursive `execute_operators` call holds a cheap reference instead of
     /// deep-cloning the set per nested Form XObject. Recomputed on the first
@@ -576,6 +593,19 @@ pub struct PageRenderer {
     pub(crate) icc_transform_cache: IccTransformCache,
     /// Compiled type 4 tint transforms, cleared with the transform cache.
     pub(crate) tint_program_cache: TintProgramCache,
+    /// The functions of this page's shadings; `None` for one that does not load.
+    shading_functions: Mutex<HashMap<Holder, Option<Arc<ShadingFunction>>>>,
+    /// The room for [`Self::shading_functions`].
+    shading_room: Room,
+    /// The graphics state dictionaries of this page that are, or are held by, an object.
+    ext_g_states: Mutex<HashMap<Holder, Option<Arc<ParsedExtGState>>>>,
+    /// The room for [`Self::ext_g_states`].
+    ext_g_state_room: Room,
+    /// What preparing the shading functions written in place may come to for a page. They are
+    /// not kept, so it is never given back.
+    in_place_room: Room,
+    /// What may still be read for the functions and states that no object holds.
+    in_place_budget: MeshBudget,
     /// Depth counter for the SMask materialisation path. Incremented
     /// on entry to [`Self::apply_smask_after_paint`] and decremented
     /// on exit. When the counter reaches [`MAX_SMASK_DEPTH`] further
@@ -712,6 +742,8 @@ pub struct PageRenderer {
     /// and its operators parsed once for each set of inline-image colour
     /// spaces it was parsed under (the parse reads them, §8.9.7).
     forms_seen: HashMap<ObjectRef, FormContent>,
+    /// What the mesh shadings of this page may still cost.
+    mesh_budget: MeshBudget,
     /// Operators held in [`Self::forms_seen`], bounded by
     /// [`MAX_CACHED_FORM_OPERATORS`].
     form_operators_held: usize,
@@ -721,8 +753,14 @@ pub struct PageRenderer {
     /// Images this page has decoded, by object and the device size they are
     /// drawn at.
     images_seen: HashMap<(ObjectRef, Option<(u32, u32)>), Vec<KeptImage>>,
-    /// Image bytes held in [`Self::images_seen`], bounded by
-    /// [`MAX_CACHED_IMAGE_BYTES`].
+    /// The images this page drew again, as they were prepared.
+    prepared_images: PreparedImages,
+    /// What this page has read of its images.
+    image_reads: ImageReads,
+    /// The same for the ink an image lays, which is read beside its picture.
+    image_ink_reads: ImageReads,
+    /// Image bytes held in [`Self::images_seen`] and [`Self::prepared_images`],
+    /// bounded by [`MAX_CACHED_IMAGE_BYTES`].
     image_bytes_held: usize,
     /// Soft masks this page has rendered, at most [`MAX_KEPT_SOFT_MASKS`].
     soft_masks_seen: Vec<KeptSoftMask>,
@@ -809,12 +847,18 @@ impl PageRenderer {
             crop_user: None,
             path_rasterizer: PathRasterizer::with_thin_line_floor(thin_line_floor),
             text_rasterizer: TextRasterizer::new(),
-            fonts: HashMap::new(),
-            keyed_fonts: HashMap::new(),
-            color_spaces: Arc::default(),
+            fonts: Fonts::default(),
+            tables: ReadTables::default(),
+            color_spaces: ColorSpaces::default(),
             excluded_layers_snapshot: None,
             icc_transform_cache: IccTransformCache::new(),
             tint_program_cache: TintProgramCache::new(),
+            shading_functions: Mutex::default(),
+            shading_room: Room::default(),
+            ext_g_states: Mutex::default(),
+            ext_g_state_room: Room::default(),
+            in_place_room: Room::of(MAX_IN_PLACE_BYTES),
+            in_place_budget: MeshBudget::default(),
             smask_depth: 0,
             form_depth: 0,
             form_budget: crate::limits::FormBudget::default(),
@@ -844,9 +888,13 @@ impl PageRenderer {
             type3_blend: None,
             type3_fill_lock: None,
             forms_seen: HashMap::new(),
+            mesh_budget: MeshBudget::default(),
             form_operators_held: 0,
             form_bytes_held: 0,
             images_seen: HashMap::new(),
+            prepared_images: PreparedImages::default(),
+            image_reads: ImageReads::default(),
+            image_ink_reads: ImageReads::default(),
             image_bytes_held: 0,
             soft_masks_seen: Vec::new(),
             soft_mask_bytes_held: 0,
@@ -963,7 +1011,9 @@ impl PageRenderer {
         page_num: usize,
         doc: &PdfDocument,
     ) -> Result<RenderedImage> {
+        let _buffers = PageBuffersScope::begin();
         let _glyph_scratch = super::text_rasterizer::GlyphScratchScope::begin();
+        let _dashes = super::path_rasterizer::PageDashes::begin();
         let rendered = self.render_page_from_source(page_num, doc);
         self.drop_page_caches();
         // A page drawn from a file that changed since it was opened is an
@@ -972,16 +1022,24 @@ impl PageRenderer {
         rendered
     }
 
-    /// [`Self::render_page_with_options`], before the check that the file
-    /// read has not changed.
-    /// Drop what this page kept of its forms, images, Type 3 glyphs and soft
-    /// masks: at the start of a page, and at its end, so a renderer kept
-    /// between pages holds none of it.
+    /// Drop what this page kept of its forms, images, Type 3 glyphs, soft
+    /// masks, shading functions and graphics states: at the start of a page, and at its end,
+    /// so a renderer kept between pages holds none of it.
     fn drop_page_caches(&mut self) {
         self.forms_seen.clear();
+        self.mesh_budget = MeshBudget::default();
+        self.shading_functions.lock_or_recover().clear();
+        self.shading_room.empty();
+        self.ext_g_states.lock_or_recover().clear();
+        self.ext_g_state_room.empty();
+        self.in_place_budget = MeshBudget::default();
+        self.in_place_room = Room::of(MAX_IN_PLACE_BYTES);
         self.form_operators_held = 0;
         self.form_bytes_held = 0;
         self.images_seen.clear();
+        self.prepared_images = PreparedImages::default();
+        self.image_reads = ImageReads::default();
+        self.image_ink_reads = ImageReads::default();
         self.image_bytes_held = 0;
         self.soft_masks_seen.clear();
         self.soft_mask_bytes_held = 0;
@@ -1096,9 +1154,9 @@ impl PageRenderer {
         let _sink = doc.sink_scope();
         let _page = doc.page_warning_scope(page_num);
         // Clear caches for new page
-        self.fonts.clear();
-        self.keyed_fonts.clear();
-        self.color_spaces = Arc::default();
+        self.fonts = Fonts::default();
+        self.tables = ReadTables::default();
+        self.color_spaces = ColorSpaces::default();
         // The qcms transform cache is per-page: dropping every entry
         // keeps memory bounded when the renderer is reused across many
         // pages with distinct /OutputIntents profiles, while still
@@ -1237,7 +1295,7 @@ impl PageRenderer {
         // Get page resources
 
         // Pre-load resources (v0.3.18 synchronization)
-        self.load_resources(doc, &resources)?;
+        self.enter_resources(doc, &resources, None)?;
 
         // Decide whether to allocate the CMYK + spot-ink sidecar. The
         // CMYK plane costs `4·width·height` bytes per page and mirrors
@@ -1390,89 +1448,37 @@ impl PageRenderer {
         }) else {
             return;
         };
-        if let Some(info) = self.fonts.get(name).map(Arc::clone) {
+        if let Some(mut in_force) = self.fonts.font(name).cloned() {
             let key = font_object_key(font);
-            self.keyed_fonts.insert(key.clone(), font);
-            self.fonts.insert(key.clone(), info);
+            in_force.object = Object::Reference(font);
+            self.fonts.hold(&key, in_force);
             gs.font_name = Some(key);
         }
     }
 
-    /// Load resources (fonts, color spaces) into local cache.
-    fn load_resources(&mut self, doc: &PdfDocument, resources: &Object) -> Result<()> {
-        if let Object::Dictionary(res_dict) = resources {
-            log::debug!("Loading resources, keys: {:?}", res_dict.keys());
-            // Fonts
-            if let Some(font_obj) = res_dict.get("Font") {
-                log::debug!("Found Font resource");
-                let font_dict_obj = doc.resolve_object(font_obj)?;
-                if let Some(font_dict) = font_dict_obj.as_dict() {
-                    #[expect(
-                        clippy::iter_over_hash_type,
-                        reason = "each font is inserted into a map under its own name"
-                    )]
-                    for (name, f_obj) in font_dict {
-                        match doc.get_or_load_font_for_rendering(f_obj) {
-                            Ok(info) => {
-                                log::debug!("Resolved font '{}': subtype={}, encoding={:?}, has_to_unicode={}, has_embedded={}",
-                                    info.base_font, info.subtype, info.encoding, info.to_unicode.is_some(), info.embedded_font_data.is_some());
-                                self.fonts.insert(name.clone(), info);
-                            },
-                            Err(e) => {
-                                log::warn!(
-                                    "Failed to parse font '{}': {}. Text using this font may render incorrectly.",
-                                    name, e
-                                );
-                            },
-                        }
-                    }
-                }
-            }
+    /// Bring the fonts and the colour spaces of `resources` in reach, and return what
+    /// was in reach before, for [`leave_resources`](Self::leave_resources). `holder` is
+    /// the object they are or are written in, where that is known.
+    ///
+    /// §8.6.5.6 takes DefaultGray, DefaultRGB and DefaultCMYK from the *current*
+    /// resource dictionary, the one attached to the content stream (§7.8.3): a form with
+    /// Resources of its own does not keep the page's. A form without Resources is drawn
+    /// with what is in reach already.
+    fn enter_resources(
+        &mut self,
+        doc: &PdfDocument,
+        resources: &Object,
+        holder: Option<ObjectRef>,
+    ) -> Result<(NamedFonts, ColorSpaces)> {
+        let fonts = self.tables.fonts(doc, resources, holder)?;
+        let spaces = self.tables.spaces(doc, resources, holder)?;
+        let spaces = self.color_spaces.within(spaces);
+        Ok((self.fonts.enter(fonts), std::mem::replace(&mut self.color_spaces, spaces)))
+    }
 
-            // Color Spaces
-            //
-            // §8.6.5.6 takes DefaultGray, DefaultRGB and DefaultCMYK from the
-            // *current* resource dictionary, the one attached to the content
-            // stream (§7.8.3). A form with Resources of its own does not keep
-            // the page's: they are cleared, and only this dictionary's own
-            // declare them. A form without Resources is loaded with its
-            // parent's dictionary, which declares them again.
-            for key in ["DefaultGray", "DefaultRGB", "DefaultCMYK"] {
-                if self.color_spaces.contains_key(key) {
-                    Arc::make_mut(&mut self.color_spaces).remove(key);
-                }
-            }
-            if let Some(cs_obj) = res_dict.get("ColorSpace") {
-                log::debug!("Found ColorSpace resource");
-                let cs_dict_obj = doc.resolve_object(cs_obj)?;
-                if let Some(cs_dict) = cs_dict_obj.as_dict() {
-                    let color_spaces = Arc::make_mut(&mut self.color_spaces);
-                    #[expect(
-                        clippy::iter_over_hash_type,
-                        reason = "each colour space is inserted into a map under its own name"
-                    )]
-                    for (name, o) in cs_dict {
-                        if let Ok(resolved_cs) = doc.resolve_object(o) {
-                            log::debug!("Resolved color space '{}': {:?}", name, resolved_cs);
-                            color_spaces.insert(name.clone(), resolved_cs);
-                        }
-                    }
-                }
-            }
-
-            // XObjects
-            // Read in place: a form drawn with its page's resources runs this
-            // for every `Do`, and a copy of a page's XObjects for each made a
-            // page of n forms n².
-            if let Some(xobj_obj) = res_dict.get("XObject") {
-                let xobj_dict_obj = doc.resolve_shared(xobj_obj)?;
-                if let Some(xobj_dict) = xobj_dict_obj.as_dict() {
-                    log::debug!("XObject dict keys: {:?}", xobj_dict.keys());
-                }
-            }
-        }
-
-        Ok(())
+    fn leave_resources(&mut self, (fonts, spaces): (NamedFonts, ColorSpaces)) {
+        self.fonts.return_to(fonts);
+        self.color_spaces = spaces;
     }
 
     /// Execute PDF operators to render content.
@@ -1504,7 +1510,7 @@ impl PageRenderer {
     /// `execute_operators` with a clip already in force at depth 0.
     ///
     /// A nested content stream gets a fresh clip stack, and `Q` never pops
-    /// below depth 0 (`clip_stack.len() > 1` guards the pop), so a clip
+    /// below depth 0 (`ClipStack::restore` guards the pop), so a clip
     /// installed here survives however unbalanced the stream's own `q`/`Q`
     /// pairs are. That is what makes it safe to express a form's `/BBox` this
     /// way rather than by wrapping the stream's operators in an injected
@@ -1658,15 +1664,9 @@ impl PageRenderer {
         // copy is a full-surface `memcpy`, and on a 2384x4533 pt drawing with
         // 36,706 `q` operators — 36,456 of them with a live mask — that term
         // was measured at 302 GB moved in 33.5 s, or 9.0 GB/s, which is memory
-        // bandwidth rather than rasterisation. `apply_pending_clip` is the only
-        // writer, so the copy was speculative: it paid for a mutation that most
-        // scopes never make.
-        //
-        // Sharing moves the copy to the write, and the write must therefore
-        // un-share first — `Arc::make_mut` below. Without that, intersecting a
-        // clip inside `q`/`Q` would narrow the enclosing scope's mask too, which
-        // §8.4.4 forbids: `Q` restores the state the `q` saved.
-        let mut clip_stack: Vec<Option<Arc<tiny_skia::Mask>>> = vec![initial_clip];
+        // bandwidth rather than rasterisation. Narrowing the clip gives the
+        // scope a mask of its own, so that `Q` finds the one `q` saved (§8.4.4).
+        let mut clip_stack = ClipStack::new(initial_clip);
 
         // WS1.5b — text-clip accumulator (ISO 32000-1 §9.3.6 / Table 106,
         // `Tr` modes 4–7). Text render modes ≥4 add the union of their glyph
@@ -1678,7 +1678,7 @@ impl PageRenderer {
         // lazily only when a mode-≥4 show actually fires, and modes 0–3 never
         // touch it. Complexity is inherently capped — coverage folds into a
         // fixed-size buffer, so no unbounded path growth is possible.
-        let mut text_clip_accum: Option<Pixmap> = None;
+        let mut text_clip_accum: Option<(Pixmap, DeviceRows)> = None;
 
         // OCG layer exclusion tracking.
         // `excluded_layer_depth` counts how many nested BDC/OC scopes we are
@@ -1699,12 +1699,12 @@ impl PageRenderer {
         // resource dict once at the top of the operator loop and keeping a
         // borrow into it collapses the per-`gs` work to a small `get` +
         // resolve of just the inner state dict.
-        let ext_g_state_resolved: Option<Object> = match resources {
-            Object::Dictionary(rd) => rd.get("ExtGState").and_then(|o| doc.resolve_object(o).ok()),
+        let ext_g_state_resolved = match resources {
+            Object::Dictionary(rd) => rd.get("ExtGState").and_then(|o| doc.resolve_shared(o).ok()),
             _ => None,
         };
         let ext_g_states: Option<&std::collections::HashMap<String, Object>> =
-            ext_g_state_resolved.as_ref().and_then(|o| o.as_dict());
+            ext_g_state_resolved.as_deref().and_then(|o| o.as_dict());
         // Cache parsed state per `dict_name` so the inner-dict resolve happens
         // at most once per unique name in scope.
         let mut ext_g_state_cache: std::collections::HashMap<String, ParsedExtGState> =
@@ -1722,7 +1722,7 @@ impl PageRenderer {
                         base_transform,
                         pixmap,
                     );
-                    let element_clip = clip_stack.last().and_then(|c| c.as_deref());
+                    let element_clip = clip_stack.mask();
                     // Content in an OFF optional-content group is not painted,
                     // so it has no shape to knock anything out with.
                     let coverage = if excluded_layer_depth > 0 {
@@ -1754,24 +1754,17 @@ impl PageRenderer {
                 Operator::SaveState => {
                     gs_stack.save();
                     // Share the current clip with the new graphics state level.
-                    // This is an `Arc` refcount bump, not a mask copy; the new
-                    // level may still modify its clip without affecting its
-                    // parent, because `apply_pending_clip` un-shares before it
-                    // writes.
-                    let current_clip = clip_stack.last().cloned().flatten();
-                    clip_stack.push(current_clip);
+                    clip_stack.save();
                     log::debug!(
                         "q (SaveState), depth={}, clip_stack depth={}",
                         gs_stack.depth(),
-                        clip_stack.len()
+                        clip_stack.saved() + 1
                     );
                 },
                 Operator::RestoreState => {
                     gs_stack.restore();
                     // Restore previous clipping region by popping current level
-                    if clip_stack.len() > 1 {
-                        clip_stack.pop();
-                    }
+                    clip_stack.restore();
                     // A `W` still waiting for its path belongs to the state
                     // `Q` discards (§8.4.2, §8.5.4); it must not clip what
                     // follows.
@@ -1780,7 +1773,7 @@ impl PageRenderer {
                     log::debug!(
                         "Q (RestoreState), depth={}, clip_stack depth={}",
                         gs_stack.depth(),
-                        clip_stack.len()
+                        clip_stack.saved() + 1
                     );
                 },
                 Operator::Cm { a, b, c, d, e, f } => {
@@ -1904,7 +1897,7 @@ impl PageRenderer {
                     // identity and tint, including its spot ink list —
                     // round 2 QA pinned that the spot mirror would then
                     // write the prior /CS_A's spot lane.
-                    let resolved = self.color_spaces.get(name).cloned();
+                    let resolved = self.color_spaces.shared(name).cloned();
                     // §10.7.3: the §8.6.8 initial-colour evaluation runs an
                     // ICC retarget for DeviceN /Process /ICCBased; thread
                     // the live gs intent through so a prior `/Perceptual ri`
@@ -1914,7 +1907,7 @@ impl PageRenderer {
                     );
                     let initial = sidecar_mod::initial_colour_for_space(
                         name,
-                        resolved.as_ref(),
+                        resolved.as_deref(),
                         doc,
                         intent_for_initial,
                         Some(&self.icc_transform_cache),
@@ -1933,13 +1926,13 @@ impl PageRenderer {
                     log::debug!("SetFillColorSpace: {}", name);
                 },
                 Operator::SetStrokeColorSpace { name } => {
-                    let resolved = self.color_spaces.get(name).cloned();
+                    let resolved = self.color_spaces.shared(name).cloned();
                     let intent_for_initial = crate::color::RenderingIntent::from_pdf_name(
                         &gs_stack.current().rendering_intent,
                     );
                     let initial = sidecar_mod::initial_colour_for_space(
                         name,
-                        resolved.as_ref(),
+                        resolved.as_deref(),
                         doc,
                         intent_for_initial,
                         Some(&self.icc_transform_cache),
@@ -2598,7 +2591,7 @@ impl PageRenderer {
                     // §8.11.3.2: the clip applies even inside hidden content.
                     materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                     if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         if let Some(path) = current_path.finish().filter(|path| {
                             let gs = gs_stack.current();
                             let transform = combine_transforms(base_transform, &gs.ctm);
@@ -2618,16 +2611,27 @@ impl PageRenderer {
                             );
                             let render_gs: &GraphicsState = spliced.as_ref().unwrap_or(&gs_clone);
                             let transform = combine_transforms(base_transform, &gs_clone.ctm);
-                            let smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                            let stroke_rows = rows_of_stroke(&path, transform, &gs_clone);
+                            let smask_snap = self.smask_snapshot(pixmap, stroke_rows, &gs_clone);
                             let smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
-                            let overprint_snap = self.overprint_snapshot(pixmap, &gs_clone, false);
-                            let cmyk_compose_snap =
-                                self.cmyk_compose_snapshot(pixmap, &gs_clone, doc, false);
+                            let overprint_snap =
+                                self.overprint_snapshot(pixmap, stroke_rows, &gs_clone, false);
+                            let cmyk_compose_snap = self.cmyk_compose_snapshot(
+                                pixmap,
+                                stroke_rows,
+                                &gs_clone,
+                                doc,
+                                false,
+                            );
                             let cmyk_sidecar_snap =
-                                self.cmyk_sidecar_snapshot(pixmap, &gs_clone, false);
-                            let ink_snap = self.blend_snapshot(pixmap, &gs_clone);
-                            let rgb_sidecar_snap =
-                                self.cmyk_sidecar_snapshot_for_rgb_paint(pixmap, &gs_clone, false);
+                                self.cmyk_sidecar_snapshot(pixmap, stroke_rows, &gs_clone, false);
+                            let ink_snap = self.blend_snapshot(pixmap, stroke_rows, &gs_clone);
+                            let rgb_sidecar_snap = self.cmyk_sidecar_snapshot_for_rgb_paint(
+                                pixmap,
+                                stroke_rows,
+                                &gs_clone,
+                                false,
+                            );
                             let cmyk_coverage =
                                 self.rasterise_stroke_coverage(&path, transform, &gs_clone, clip);
                             let stroke_by_pattern = self.stroke_with_pattern(
@@ -2669,7 +2673,7 @@ impl PageRenderer {
                                 if !stroke_by_pattern {
                                     self.lay_process_ink(
                                         cmyk_coverage.as_ref(),
-                                        ink_snap.as_deref(),
+                                        ink_snap.as_ref(),
                                         &gs_clone,
                                         doc,
                                         false,
@@ -2700,7 +2704,7 @@ impl PageRenderer {
                             if !(stroke_by_pattern && self.lays_ink()) {
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     cmyk_coverage.as_ref(),
-                                    ink_snap.as_deref(),
+                                    ink_snap.as_ref(),
                                     &gs_clone,
                                     false,
                                 );
@@ -2737,7 +2741,7 @@ impl PageRenderer {
                     // §8.11.3.2: the clip applies even inside hidden content.
                     materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                     if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         if let Some(path) = current_path.finish().filter(|path| {
                             let gs = gs_stack.current();
                             let transform = combine_transforms(base_transform, &gs.ctm);
@@ -2791,8 +2795,9 @@ impl PageRenderer {
                             // `paint_shading_pattern_through_mask` and returns
                             // its success, and neither consults `gs.smask` —
                             // the `mask` there is the filled path's coverage.
+                            let fill_rows = rows_of_fill(&path, transform);
                             let pattern_smask_snap = if pattern_space_fill {
-                                self.smask_snapshot(pixmap, &gs_clone)
+                                self.smask_snapshot(pixmap, fill_rows, &gs_clone)
                             } else {
                                 None
                             };
@@ -2836,17 +2841,18 @@ impl PageRenderer {
                                 // paint so the post-paint modulators can
                                 // blend the backdrop (snapshot) with the
                                 // painted result.
-                                let smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                                let smask_snap = self.smask_snapshot(pixmap, fill_rows, &gs_clone);
                                 let smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
                                 let overprint_snap =
-                                    self.overprint_snapshot(pixmap, &gs_clone, true);
-                                let cmyk_compose_snap =
-                                    self.cmyk_compose_snapshot(pixmap, &gs_clone, doc, true);
+                                    self.overprint_snapshot(pixmap, fill_rows, &gs_clone, true);
+                                let cmyk_compose_snap = self
+                                    .cmyk_compose_snapshot(pixmap, fill_rows, &gs_clone, doc, true);
                                 let cmyk_sidecar_snap =
-                                    self.cmyk_sidecar_snapshot(pixmap, &gs_clone, true);
-                                let ink_snap = self.blend_snapshot(pixmap, &gs_clone);
-                                let rgb_sidecar_snap = self
-                                    .cmyk_sidecar_snapshot_for_rgb_paint(pixmap, &gs_clone, true);
+                                    self.cmyk_sidecar_snapshot(pixmap, fill_rows, &gs_clone, true);
+                                let ink_snap = self.blend_snapshot(pixmap, fill_rows, &gs_clone);
+                                let rgb_sidecar_snap = self.cmyk_sidecar_snapshot_for_rgb_paint(
+                                    pixmap, fill_rows, &gs_clone, true,
+                                );
                                 let cmyk_coverage = self.rasterise_fill_coverage(
                                     &path,
                                     transform,
@@ -2884,7 +2890,7 @@ impl PageRenderer {
                                 if self.lays_ink() {
                                     self.lay_process_ink(
                                         cmyk_coverage.as_ref(),
-                                        ink_snap.as_deref(),
+                                        ink_snap.as_ref(),
                                         &gs_clone,
                                         doc,
                                         true,
@@ -2913,7 +2919,7 @@ impl PageRenderer {
                                 }
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     cmyk_coverage.as_ref(),
-                                    ink_snap.as_deref(),
+                                    ink_snap.as_ref(),
                                     &gs_clone,
                                     true,
                                 );
@@ -2952,7 +2958,7 @@ impl PageRenderer {
                     // §8.11.3.2: the clip applies even inside hidden content.
                     materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                     if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         // ISO 32000-1 §8.5.3.1 Table 60: `b` and `b*` close
                         // the path before fill+stroke. The parser does not
                         // decompose them (unlike `s`, which is emitted as
@@ -3022,8 +3028,9 @@ impl PageRenderer {
                             // §11.6.4.3 applies to the pattern route too;
                             // see the `f` handler above. Snapshot before the
                             // pattern paints so the mask can modulate it.
+                            let fill_rows = rows_of_fill(&path, transform);
                             let pattern_smask_snap = if pattern_space_fill {
-                                self.smask_snapshot(pixmap, &gs_clone)
+                                self.smask_snapshot(pixmap, fill_rows, &gs_clone)
                             } else {
                                 None
                             };
@@ -3073,13 +3080,15 @@ impl PageRenderer {
                                 }
                             }
                             if !fill_by_pattern {
-                                let fill_smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                                let fill_smask_snap =
+                                    self.smask_snapshot(pixmap, fill_rows, &gs_clone);
                                 let fill_smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
                                 let fill_overprint_snap =
-                                    self.overprint_snapshot(pixmap, &gs_clone, true);
-                                let fill_cmyk_compose_snap =
-                                    self.cmyk_compose_snapshot(pixmap, &gs_clone, doc, true);
-                                let fill_ink_snap = self.blend_snapshot(pixmap, &gs_clone);
+                                    self.overprint_snapshot(pixmap, fill_rows, &gs_clone, true);
+                                let fill_cmyk_compose_snap = self
+                                    .cmyk_compose_snapshot(pixmap, fill_rows, &gs_clone, doc, true);
+                                let fill_ink_snap =
+                                    self.blend_snapshot(pixmap, fill_rows, &gs_clone);
                                 let fill_lays_spot = self.spot_paint_active(&gs_clone, true);
                                 // §11.7.3 + §11.3.3 require per-pixel
                                 // coverage on every lane. The path-Fill
@@ -3113,7 +3122,7 @@ impl PageRenderer {
                                 }
                                 self.lay_process_ink(
                                     fill_cmyk_coverage.as_ref(),
-                                    fill_ink_snap.as_deref(),
+                                    fill_ink_snap.as_ref(),
                                     &gs_clone,
                                     doc,
                                     true,
@@ -3121,7 +3130,7 @@ impl PageRenderer {
                                 if fill_lays_spot {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         fill_cmyk_coverage.as_ref(),
-                                        fill_ink_snap.as_deref(),
+                                        fill_ink_snap.as_ref(),
                                         &gs_clone,
                                         true,
                                     );
@@ -3142,13 +3151,21 @@ impl PageRenderer {
 
                             // Stroke side: same snapshot/apply pattern
                             // against the stroke-side fields.
-                            let stroke_smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                            let stroke_rows = rows_of_stroke(&path, transform, &gs_clone);
+                            let stroke_smask_snap =
+                                self.smask_snapshot(pixmap, stroke_rows, &gs_clone);
                             let stroke_smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
                             let stroke_overprint_snap =
-                                self.overprint_snapshot(pixmap, &gs_clone, false);
-                            let stroke_cmyk_compose_snap =
-                                self.cmyk_compose_snapshot(pixmap, &gs_clone, doc, false);
-                            let stroke_ink_snap = self.blend_snapshot(pixmap, &gs_clone);
+                                self.overprint_snapshot(pixmap, stroke_rows, &gs_clone, false);
+                            let stroke_cmyk_compose_snap = self.cmyk_compose_snapshot(
+                                pixmap,
+                                stroke_rows,
+                                &gs_clone,
+                                doc,
+                                false,
+                            );
+                            let stroke_ink_snap =
+                                self.blend_snapshot(pixmap, stroke_rows, &gs_clone);
                             let stroke_lays_spot = self.spot_paint_active(&gs_clone, false);
                             let stroke_cmyk_coverage =
                                 self.rasterise_stroke_coverage(&path, transform, &gs_clone, clip);
@@ -3180,7 +3197,7 @@ impl PageRenderer {
                             if !stroke_by_pattern {
                                 self.lay_process_ink(
                                     stroke_cmyk_coverage.as_ref(),
-                                    stroke_ink_snap.as_deref(),
+                                    stroke_ink_snap.as_ref(),
                                     &gs_clone,
                                     doc,
                                     false,
@@ -3189,7 +3206,7 @@ impl PageRenderer {
                             if stroke_lays_spot && !(stroke_by_pattern && self.lays_ink()) {
                                 self.mirror_spot_paint_into_sidecar_with_coverage(
                                     stroke_cmyk_coverage.as_ref(),
-                                    stroke_ink_snap.as_deref(),
+                                    stroke_ink_snap.as_ref(),
                                     &gs_clone,
                                     false,
                                 );
@@ -3226,7 +3243,7 @@ impl PageRenderer {
                     // §8.11.3.2: the clip applies even inside hidden content.
                     materialise_deferred_clip(&mut pending_clip, &mut deferred_clip, &current_path);
                     if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         if let Some(path) = current_path.finish().filter(|path| {
                             let gs = gs_stack.current();
                             let transform = combine_transforms(base_transform, &gs.ctm);
@@ -3277,8 +3294,9 @@ impl PageRenderer {
                             // §11.6.4.3 applies to the pattern route too;
                             // see the `f` handler above. Snapshot before the
                             // pattern paints so the mask can modulate it.
+                            let fill_rows = rows_of_fill(&path, transform);
                             let pattern_smask_snap = if pattern_space_fill {
-                                self.smask_snapshot(pixmap, &gs_clone)
+                                self.smask_snapshot(pixmap, fill_rows, &gs_clone)
                             } else {
                                 None
                             };
@@ -3326,13 +3344,15 @@ impl PageRenderer {
                                 }
                             }
                             if !fill_by_pattern {
-                                let fill_smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                                let fill_smask_snap =
+                                    self.smask_snapshot(pixmap, fill_rows, &gs_clone);
                                 let fill_smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
                                 let fill_overprint_snap =
-                                    self.overprint_snapshot(pixmap, &gs_clone, true);
-                                let fill_cmyk_compose_snap =
-                                    self.cmyk_compose_snapshot(pixmap, &gs_clone, doc, true);
-                                let fill_ink_snap = self.blend_snapshot(pixmap, &gs_clone);
+                                    self.overprint_snapshot(pixmap, fill_rows, &gs_clone, true);
+                                let fill_cmyk_compose_snap = self
+                                    .cmyk_compose_snapshot(pixmap, fill_rows, &gs_clone, doc, true);
+                                let fill_ink_snap =
+                                    self.blend_snapshot(pixmap, fill_rows, &gs_clone);
                                 let fill_lays_spot = self.spot_paint_active(&gs_clone, true);
                                 // §11.7.3 + §11.3.3 spot mirror needs a
                                 // real per-pixel coverage mask — see the
@@ -3378,7 +3398,7 @@ impl PageRenderer {
                                 }
                                 self.lay_process_ink(
                                     fill_cmyk_coverage.as_ref(),
-                                    fill_ink_snap.as_deref(),
+                                    fill_ink_snap.as_ref(),
                                     &gs_clone,
                                     doc,
                                     true,
@@ -3386,7 +3406,7 @@ impl PageRenderer {
                                 if fill_lays_spot {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         fill_cmyk_coverage.as_ref(),
-                                        fill_ink_snap.as_deref(),
+                                        fill_ink_snap.as_ref(),
                                         &gs_clone,
                                         true,
                                     );
@@ -3408,13 +3428,21 @@ impl PageRenderer {
                             if matches!(op, Operator::FillStrokeEvenOdd) {
                                 // Stroke side: same snapshot/paint/apply
                                 // cycle against the stroke fields.
-                                let stroke_smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                                let stroke_rows = rows_of_stroke(&path, transform, &gs_clone);
+                                let stroke_smask_snap =
+                                    self.smask_snapshot(pixmap, stroke_rows, &gs_clone);
                                 let stroke_smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
                                 let stroke_overprint_snap =
-                                    self.overprint_snapshot(pixmap, &gs_clone, false);
-                                let stroke_cmyk_compose_snap =
-                                    self.cmyk_compose_snapshot(pixmap, &gs_clone, doc, false);
-                                let stroke_ink_snap = self.blend_snapshot(pixmap, &gs_clone);
+                                    self.overprint_snapshot(pixmap, stroke_rows, &gs_clone, false);
+                                let stroke_cmyk_compose_snap = self.cmyk_compose_snapshot(
+                                    pixmap,
+                                    stroke_rows,
+                                    &gs_clone,
+                                    doc,
+                                    false,
+                                );
+                                let stroke_ink_snap =
+                                    self.blend_snapshot(pixmap, stroke_rows, &gs_clone);
                                 let stroke_lays_spot = self.spot_paint_active(&gs_clone, false);
                                 let stroke_cmyk_coverage = self
                                     .rasterise_stroke_coverage(&path, transform, &gs_clone, clip);
@@ -3447,7 +3475,7 @@ impl PageRenderer {
                                 if !stroke_by_pattern {
                                     self.lay_process_ink(
                                         stroke_cmyk_coverage.as_ref(),
-                                        stroke_ink_snap.as_deref(),
+                                        stroke_ink_snap.as_ref(),
                                         &gs_clone,
                                         doc,
                                         false,
@@ -3456,7 +3484,7 @@ impl PageRenderer {
                                 if stroke_lays_spot && !(stroke_by_pattern && self.lays_ink()) {
                                     self.mirror_spot_paint_into_sidecar_with_coverage(
                                         stroke_cmyk_coverage.as_ref(),
-                                        stroke_ink_snap.as_deref(),
+                                        stroke_ink_snap.as_ref(),
                                         &gs_clone,
                                         false,
                                     );
@@ -3495,25 +3523,15 @@ impl PageRenderer {
                 // §8.11.3.2 (`docs/spec/pdf.md` 15700) has graphics state
                 // operations, "clipping" among them, "still be applied" there,
                 // and a `W n` in a hidden section bounds what follows.
+                //
+                // §8.5.4: the clipping path is modified by the painting operator, from
+                // the path as it stands there. Taken at each `W`, a long path was
+                // copied as often as the operator is written.
                 Operator::ClipNonZero => {
-                    if let Some(path) = current_path.clone().finish() {
-                        pending_clip = Some((path, tiny_skia::FillRule::Winding));
-                    } else if let Some(empty) = degenerate_clip_path(&current_path) {
-                        pending_clip = Some((empty, tiny_skia::FillRule::Winding));
-                    } else {
-                        // No path yet — §8.5.4 takes it at the painting
-                        // operator.
-                        deferred_clip = Some(tiny_skia::FillRule::Winding);
-                    }
+                    deferred_clip = Some(tiny_skia::FillRule::Winding);
                 },
                 Operator::ClipEvenOdd => {
-                    if let Some(path) = current_path.clone().finish() {
-                        pending_clip = Some((path, tiny_skia::FillRule::EvenOdd));
-                    } else if let Some(empty) = degenerate_clip_path(&current_path) {
-                        pending_clip = Some((empty, tiny_skia::FillRule::EvenOdd));
-                    } else {
-                        deferred_clip = Some(tiny_skia::FillRule::EvenOdd);
-                    }
+                    deferred_clip = Some(tiny_skia::FillRule::EvenOdd);
                 },
 
                 // Text object operators
@@ -3528,7 +3546,9 @@ impl PageRenderer {
                     // at ET). Any leftover from a malformed/unterminated prior
                     // block, or from text shown outside a text object, which no
                     // ET ends, is discarded here.
-                    text_clip_accum = None;
+                    if let Some((scratch, rows)) = text_clip_accum.take() {
+                        give_back_pixmap(scratch, rows);
+                    }
                     let gs = gs_stack.current_mut();
                     gs.text_matrix = Matrix::identity();
                     gs.text_line_matrix = Matrix::identity();
@@ -3542,30 +3562,10 @@ impl PageRenderer {
                     // accumulator (e.g. every glyph was whitespace or lacked an
                     // outline) is treated as degenerate and leaves the clip
                     // unchanged rather than collapsing it to empty.
-                    if let Some(scratch) = text_clip_accum.take() {
-                        let has_coverage = scratch
-                            .data()
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .any(|px| px[3] != 0);
-                        if has_coverage {
-                            let text_mask = tiny_skia::Mask::from_pixmap(
-                                scratch.as_ref(),
-                                tiny_skia::MaskType::Alpha,
-                            );
-                            // Intersect (logical AND) the glyph silhouette with
-                            // the current scope's clip so subsequent content is
-                            // confined to the text shape *within* the existing
-                            // clip — never widened past it.
-                            if let Some(slot) = clip_stack.last_mut() {
-                                let existing = slot.take();
-                                *slot = Some(Arc::new(intersect_with_inherited(
-                                    text_mask,
-                                    existing.as_deref(),
-                                )));
-                            }
-                        }
+                    if let Some((scratch, rows)) = text_clip_accum.take() {
+                        // Intersect the glyph silhouettes with the current
+                        // scope's clip, never widened past it.
+                        clip_stack.narrow_to_text(scratch, rows, clip_stack.saved() + 1);
                     }
                 },
 
@@ -3605,7 +3605,7 @@ impl PageRenderer {
                             {
                                 let outer = std::mem::replace(
                                     &mut self.type3_clip,
-                                    clip_stack.last().cloned().flatten(),
+                                    clip_stack.current().cloned(),
                                 );
                                 let drawn = self.render_type3_text(
                                     pixmap,
@@ -3628,7 +3628,7 @@ impl PageRenderer {
                     }
                     let gs = gs_stack.current();
                     let advance = if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         let transform = combine_transforms(base_transform, &gs.ctm);
                         // WS1.5b — modes 4–7 add this show's glyph
                         // outlines to the text clip path (applied at ET).
@@ -3657,16 +3657,30 @@ impl PageRenderer {
                         // showing is a fill-side paint (modulated by
                         // Tr render mode for stroke). One snapshot
                         // per Tj call brackets the whole string.
-                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let rows = self.rows_of_text(pixmap, gs, doc, |r, page, gs| {
+                            let _ = r.render_text(
+                                page,
+                                text,
+                                transform,
+                                gs,
+                                None,
+                                resources,
+                                doc,
+                                None,
+                                &self.fonts,
+                            );
+                        });
+                        let smask_snap = self.smask_snapshot(pixmap, rows, gs);
                         let smask_spot_snap = self.smask_spot_snapshot(gs);
-                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let overprint_snap = self.overprint_snapshot(pixmap, rows, gs, true);
+                        let cmyk_compose_snap =
+                            self.cmyk_compose_snapshot(pixmap, rows, gs, doc, true);
                         let lays_spot = self.text_fill_lays_spot(gs);
                         // §9.4 + §11.7.3 + §11.3.3: rasterise the
                         // glyph-outline coverage in parallel with
                         // the visible paint so the spot mirror has
                         // a geometry-true per-pixel coverage mask.
-                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let ink_snap = self.blend_snapshot(pixmap, rows, gs);
                         let text_coverage = lays_spot
                             .then(|| {
                                 self.rasterise_text_coverage_render_text(
@@ -3764,7 +3778,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
-                                ink_snap.as_deref(),
+                                ink_snap.as_ref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -3774,7 +3788,7 @@ impl PageRenderer {
                             transform,
                             &gs_for_apply,
                             !pattern_painted,
-                            ink_snap.as_deref(),
+                            ink_snap.as_ref(),
                             resources,
                             doc,
                             clip,
@@ -3817,7 +3831,7 @@ impl PageRenderer {
                             {
                                 let outer = std::mem::replace(
                                     &mut self.type3_clip,
-                                    clip_stack.last().cloned().flatten(),
+                                    clip_stack.current().cloned(),
                                 );
                                 let drawn = self.render_type3_text(
                                     pixmap,
@@ -3841,7 +3855,7 @@ impl PageRenderer {
 
                     let gs = gs_stack.current();
                     let advance = if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         let transform = combine_transforms(base_transform, &gs.ctm);
                         log::debug!(
                             "' (Quote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
@@ -3870,12 +3884,26 @@ impl PageRenderer {
                         // on the prior colour-setting ops, so the resolve
                         // happens here, not inside `T*`.
                         let colors = self.pipeline_resolve_text_colors(doc, gs);
-                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let rows = self.rows_of_text(pixmap, gs, doc, |r, page, gs| {
+                            let _ = r.render_text(
+                                page,
+                                text,
+                                transform,
+                                gs,
+                                None,
+                                resources,
+                                doc,
+                                None,
+                                &self.fonts,
+                            );
+                        });
+                        let smask_snap = self.smask_snapshot(pixmap, rows, gs);
                         let smask_spot_snap = self.smask_spot_snapshot(gs);
-                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let overprint_snap = self.overprint_snapshot(pixmap, rows, gs, true);
+                        let cmyk_compose_snap =
+                            self.cmyk_compose_snapshot(pixmap, rows, gs, doc, true);
                         let lays_spot = self.text_fill_lays_spot(gs);
-                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let ink_snap = self.blend_snapshot(pixmap, rows, gs);
                         let text_coverage = lays_spot
                             .then(|| {
                                 self.rasterise_text_coverage_render_text(
@@ -3973,7 +4001,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
-                                ink_snap.as_deref(),
+                                ink_snap.as_ref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -3983,7 +4011,7 @@ impl PageRenderer {
                             transform,
                             &gs_for_apply,
                             !pattern_painted,
-                            ink_snap.as_deref(),
+                            ink_snap.as_ref(),
                             resources,
                             doc,
                             clip,
@@ -4019,7 +4047,7 @@ impl PageRenderer {
                             {
                                 let outer = std::mem::replace(
                                     &mut self.type3_clip,
-                                    clip_stack.last().cloned().flatten(),
+                                    clip_stack.current().cloned(),
                                 );
                                 let drawn = self.render_type3_tj_array(
                                     pixmap,
@@ -4045,7 +4073,7 @@ impl PageRenderer {
                     }
                     let gs = gs_stack.current();
                     let advance = if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         let transform = combine_transforms(base_transform, &gs.ctm);
                         log::debug!(
                             "TJ: rendering array at Tm=[{}, {}, {}, {}, {}, {}]",
@@ -4078,12 +4106,26 @@ impl PageRenderer {
                         // calls so the colour propagates without an
                         // operator-arm-side clone of `gs`.
                         let colors = self.pipeline_resolve_text_colors(doc, gs);
-                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let rows = self.rows_of_text(pixmap, gs, doc, |r, page, gs| {
+                            let _ = r.render_tj_array(
+                                page,
+                                array,
+                                transform,
+                                gs,
+                                None,
+                                resources,
+                                doc,
+                                None,
+                                &self.fonts,
+                            );
+                        });
+                        let smask_snap = self.smask_snapshot(pixmap, rows, gs);
                         let smask_spot_snap = self.smask_spot_snapshot(gs);
-                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let overprint_snap = self.overprint_snapshot(pixmap, rows, gs, true);
+                        let cmyk_compose_snap =
+                            self.cmyk_compose_snapshot(pixmap, rows, gs, doc, true);
                         let lays_spot = self.text_fill_lays_spot(gs);
-                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let ink_snap = self.blend_snapshot(pixmap, rows, gs);
                         let text_coverage = lays_spot
                             .then(|| {
                                 self.rasterise_text_coverage_render_tj_array(
@@ -4179,7 +4221,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
-                                ink_snap.as_deref(),
+                                ink_snap.as_ref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -4189,7 +4231,7 @@ impl PageRenderer {
                             transform,
                             &gs_for_apply,
                             !pattern_painted,
-                            ink_snap.as_deref(),
+                            ink_snap.as_ref(),
                             resources,
                             doc,
                             clip,
@@ -4240,7 +4282,7 @@ impl PageRenderer {
                             {
                                 let outer = std::mem::replace(
                                     &mut self.type3_clip,
-                                    clip_stack.last().cloned().flatten(),
+                                    clip_stack.current().cloned(),
                                 );
                                 let drawn = self.render_type3_text(
                                     pixmap,
@@ -4264,7 +4306,7 @@ impl PageRenderer {
 
                     let gs = gs_stack.current();
                     let advance = if excluded_layer_depth == 0 {
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         let transform = combine_transforms(base_transform, &gs.ctm);
                         log::debug!(
                             "\" (DoubleQuote): rendering text at Tm=[{}, {}, {}, {}, {}, {}]",
@@ -4294,12 +4336,26 @@ impl PageRenderer {
                         // happens immediately before painting just like
                         // in `Tj` / `'`.
                         let colors = self.pipeline_resolve_text_colors(doc, gs);
-                        let smask_snap = self.smask_snapshot(pixmap, gs);
+                        let rows = self.rows_of_text(pixmap, gs, doc, |r, page, gs| {
+                            let _ = r.render_text(
+                                page,
+                                text,
+                                transform,
+                                gs,
+                                None,
+                                resources,
+                                doc,
+                                None,
+                                &self.fonts,
+                            );
+                        });
+                        let smask_snap = self.smask_snapshot(pixmap, rows, gs);
                         let smask_spot_snap = self.smask_spot_snapshot(gs);
-                        let overprint_snap = self.overprint_snapshot(pixmap, gs, true);
-                        let cmyk_compose_snap = self.cmyk_compose_snapshot(pixmap, gs, doc, true);
+                        let overprint_snap = self.overprint_snapshot(pixmap, rows, gs, true);
+                        let cmyk_compose_snap =
+                            self.cmyk_compose_snapshot(pixmap, rows, gs, doc, true);
                         let lays_spot = self.text_fill_lays_spot(gs);
-                        let ink_snap = self.blend_snapshot(pixmap, gs);
+                        let ink_snap = self.blend_snapshot(pixmap, rows, gs);
                         let text_coverage = lays_spot
                             .then(|| {
                                 self.rasterise_text_coverage_render_text(
@@ -4397,7 +4453,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 text_coverage.as_ref(),
-                                ink_snap.as_deref(),
+                                ink_snap.as_ref(),
                                 &gs_for_apply,
                                 true,
                             );
@@ -4407,7 +4463,7 @@ impl PageRenderer {
                             transform,
                             &gs_for_apply,
                             !pattern_painted,
-                            ink_snap.as_deref(),
+                            ink_snap.as_ref(),
                             resources,
                             doc,
                             clip,
@@ -4441,7 +4497,7 @@ impl PageRenderer {
                     if excluded_layer_depth == 0 {
                         let gs_clone = gs_stack.current().clone();
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         log::debug!("Do: rendering XObject '{}'", name);
                         // §11.4.7 + §11.7.4 + §11.4 cycle: the entire
                         // XObject paint (Form or Image) sits inside the
@@ -4479,7 +4535,8 @@ impl PageRenderer {
                         // Do attaches to the Do's entire region
                         // regardless of how the inner produced its
                         // pixels.
-                        let xobj_dict = self.xobject_dict(name, resources, doc);
+                        let xobject = self.xobject(name, resources, doc);
+                        let xobj_dict = xobject.as_ref().and_then(|stream| stream.as_dict());
                         let xobj_subtype = xobj_dict
                             .as_ref()
                             .and_then(|d| d.get("Subtype"))
@@ -4492,11 +4549,17 @@ impl PageRenderer {
                             && xobj_dict.as_ref().is_some_and(|d| {
                                 d.get("SMask").is_some_and(|m| !matches!(m, Object::Null))
                             });
+                        // A form marks what its content does.
+                        let rows = if is_form {
+                            ALL_ROWS
+                        } else {
+                            rows_of_image(transform)
+                        };
                         let (smask_snap, smask_spot_snap) = if image_smask {
                             (None, None)
                         } else {
                             (
-                                self.smask_snapshot(pixmap, &gs_clone),
+                                self.smask_snapshot(pixmap, rows, &gs_clone),
                                 self.smask_spot_snapshot(&gs_clone),
                             )
                         };
@@ -4512,14 +4575,14 @@ impl PageRenderer {
                         let overprint_snap = if is_form || !stencil {
                             None
                         } else {
-                            self.overprint_snapshot(pixmap, &gs_clone, true)
+                            self.overprint_snapshot(pixmap, rows, &gs_clone, true)
                         };
                         // The compose paints the current colour: a stencil
                         // mask's paint, not a sampled image's own colours.
                         let cmyk_compose_snap = if is_form || !stencil {
                             None
                         } else {
-                            self.cmyk_compose_snapshot(pixmap, &gs_clone, doc, true)
+                            self.cmyk_compose_snapshot(pixmap, rows, &gs_clone, doc, true)
                         };
                         // A sampled image inks the plates of its own colour
                         // space, not those of the current colour.
@@ -4538,7 +4601,7 @@ impl PageRenderer {
                         let in_pattern =
                             self.lays_ink() && self.fills_with_a_pattern(&gs_clone, resources, doc);
                         let ink_snap =
-                            (!is_form && self.lays_ink()).then(|| paint_snapshot(pixmap));
+                            (!is_form && self.lays_ink()).then(|| Backdrop::of(pixmap, rows));
                         let image_coverage = (lays_spot || lays_stencil)
                             .then(|| {
                                 self.rasterise_image_xobject_coverage(
@@ -4565,7 +4628,7 @@ impl PageRenderer {
                         if let Some(snap) = overprint_snap {
                             self.apply_overprint_after_paint(pixmap, &snap, &gs_clone, doc, true);
                         }
-                        if let Some(snap) = ink_snap.as_deref() {
+                        if let Some(snap) = ink_snap.as_ref() {
                             if stencil {
                                 if !in_pattern {
                                     self.lay_process_ink(
@@ -4585,7 +4648,7 @@ impl PageRenderer {
                         if lays_spot && !in_pattern {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 image_coverage.as_ref(),
-                                ink_snap.as_deref(),
+                                ink_snap.as_ref(),
                                 &gs_clone,
                                 true,
                             );
@@ -4618,7 +4681,7 @@ impl PageRenderer {
                     if excluded_layer_depth == 0 {
                         let gs_clone = gs_stack.current().clone();
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         let expanded =
                             crate::extractors::images::expand_inline_image_dict((**dict).clone());
                         let is_image_mask = expanded
@@ -4629,9 +4692,9 @@ impl PageRenderer {
                             dict: expanded,
                             data: bytes::Bytes::from(data.clone()),
                         };
-                        let smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                        let smask_snap = self.smask_snapshot(pixmap, ALL_ROWS, &gs_clone);
                         let smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
-                        let ink_snap = self.lays_ink().then(|| paint_snapshot(pixmap));
+                        let ink_snap = self.lays_ink().then(|| Backdrop::of(pixmap, ALL_ROWS));
                         if is_image_mask {
                             if let Err(e) = self.render_image_mask(
                                 pixmap,
@@ -4654,7 +4717,7 @@ impl PageRenderer {
                         ) {
                             report_skipped(format!("Skipping unrenderable inline image: {e}"));
                         }
-                        if let Some(snap) = ink_snap.as_deref() {
+                        if let Some(snap) = ink_snap.as_ref() {
                             if is_image_mask {
                                 if !self.fills_with_a_pattern(&gs_clone, resources, doc) {
                                     let coverage = self.stencil_coverage(
@@ -4757,7 +4820,7 @@ impl PageRenderer {
                     // through the cache for every glyph.
                     let wmode = self.fonts.get(font).map(|f| f.wmode).unwrap_or(0);
                     let gs = gs_stack.current_mut();
-                    gs.font_name = Some(font.clone());
+                    gs.font_name = Some(crate::limits::name_in_state(font.clone()));
                     gs.font_size = *size;
                     gs.text_wmode = wmode;
                 },
@@ -4770,13 +4833,11 @@ impl PageRenderer {
                     let entry = ext_g_state_cache
                         .entry(dict_name.clone())
                         .or_insert_with(|| {
-                            if let Some(states) = ext_g_states {
-                                if let Some(state_obj) = states.get(dict_name) {
-                                    return parse_ext_g_state_inner(state_obj, doc)
-                                        .unwrap_or_default();
-                                }
-                            }
-                            ParsedExtGState::default()
+                            ext_g_states
+                                .and_then(|states| states.get(dict_name))
+                                .and_then(|stated| self.ext_g_state(stated, None, doc))
+                                .map(Arc::unwrap_or_clone)
+                                .unwrap_or_default()
                         });
                     entry.apply(gs_stack.current_mut());
                     // Table 58: `/Font [font size]` is `Tf`. The font is named
@@ -4785,18 +4846,13 @@ impl PageRenderer {
                     // document's font cache.
                     if let Some((font_ref, size)) = entry.params.font {
                         let key = font_object_key(font_ref);
-                        self.keyed_fonts.insert(key.clone(), font_ref);
-                        if !self.fonts.contains_key(&key) {
-                            match doc.get_or_load_font_for_rendering(&Object::Reference(font_ref)) {
-                                Ok(info) => {
-                                    self.fonts.insert(key.clone(), info);
-                                },
-                                Err(e) => {
-                                    // Not tried again at the next `gs` of this
-                                    // dictionary.
-                                    log::warn!("ExtGState /Font {font_ref}: {e}");
-                                    entry.params.font = None;
-                                },
+                        if !self.fonts.has(&key) {
+                            let object = Object::Reference(font_ref);
+                            match self.tables.font(doc, &object) {
+                                Some(info) => self.fonts.hold(&key, NamedFont { info, object }),
+                                // Not tried again at the next `gs` of this
+                                // dictionary.
+                                None => entry.params.font = None,
                             }
                         }
                         let wmode = self.fonts.get(&key).map(|f| f.wmode).unwrap_or(0);
@@ -4846,7 +4902,7 @@ impl PageRenderer {
                                 .unwrap_or_default();
                         }
                         let transform = combine_transforms(base_transform, &gs_clone.ctm);
-                        let clip = clip_stack.last().and_then(|c| c.as_deref());
+                        let clip = clip_stack.mask();
                         // §11.4.7 + §11.7.4 + §11.4 cycle: shading is
                         // a fill-side paint, so the snapshot/apply
                         // cadence mirrors the path-Fill arm. The
@@ -4857,16 +4913,16 @@ impl PageRenderer {
                         // `gs.fill_color_cmyk`), so they only fire when
                         // the page set a CMYK fill before invoking
                         // `sh`.
-                        let smask_snap = self.smask_snapshot(pixmap, &gs_clone);
+                        let smask_snap = self.smask_snapshot(pixmap, ALL_ROWS, &gs_clone);
                         let smask_spot_snap = self.smask_spot_snapshot(&gs_clone);
                         // §8.6.7: nor to "colours that are the result of a
                         // computation, such as those in a shading pattern";
                         // the gradient's colours are not the current colour.
-                        let overprint_snap = None::<Vec<u8>>;
+                        let overprint_snap = None::<Backdrop>;
                         // Nor is it the colour the CMYK compose paints, which
                         // is the current colour.
-                        let cmyk_compose_snap = None::<Vec<u8>>;
-                        let ink_snap = self.lays_ink().then(|| paint_snapshot(pixmap));
+                        let cmyk_compose_snap = None::<Backdrop>;
+                        let ink_snap = self.lays_ink().then(|| Backdrop::of(pixmap, ALL_ROWS));
                         let lays_spot =
                             ink_snap.is_none() && self.spot_paint_active(&gs_clone, true);
                         // §8.7.4 + §11.7.3: rasterise the shading
@@ -4891,7 +4947,7 @@ impl PageRenderer {
                         if let Some(snap) = overprint_snap {
                             self.apply_overprint_after_paint(pixmap, &snap, &gs_clone, doc, true);
                         }
-                        if let Some(snap) = ink_snap.as_deref() {
+                        if let Some(snap) = ink_snap.as_ref() {
                             self.lay_shading_ink(
                                 pixmap, snap, name, transform, &gs_clone, resources, doc, clip,
                             )?;
@@ -4899,7 +4955,7 @@ impl PageRenderer {
                         if lays_spot {
                             self.mirror_spot_paint_into_sidecar_with_coverage(
                                 shading_coverage.as_ref(),
-                                ink_snap.as_deref(),
+                                ink_snap.as_ref(),
                                 &gs_clone,
                                 true,
                             );
@@ -5044,11 +5100,12 @@ impl PageRenderer {
         let string_advance = self.text_rasterizer.measure_text(text, gs, &self.fonts);
 
         // Resolve the raw Type 3 font dictionary from the resource tree.
-        let keyed = self.keyed_fonts.get(font_name).copied();
-        let font_dict_obj = keyed
-            .map(Object::Reference)
-            .or_else(|| font_entry(doc, resources, font_name))
-            .and_then(|font| doc.resolve_object(&font).ok());
+        let font_obj = match font_name.starts_with('\u{1}') {
+            true => self.fonts.font(font_name).map(|font| font.object.clone()),
+            false => font_entry(doc, resources, font_name),
+        };
+        let font_ref = font_obj.as_ref().and_then(Object::as_reference);
+        let font_dict_obj = font_obj.and_then(|font| doc.resolve_object(&font).ok());
         let font_dict = match font_dict_obj.as_ref().and_then(|o| o.as_dict()) {
             Some(d) => d,
             None => return Ok(string_advance),
@@ -5090,9 +5147,10 @@ impl PageRenderer {
         // Load the Type 3 font's own resources into the font / colour-space
         // caches for the duration of the glyph descriptions (mirrors the Form
         // XObject path so CharProcs that reference fonts / XObjects resolve).
-        let saved_fonts = self.fonts.clone();
-        let saved_color_spaces = self.color_spaces.clone();
-        let _ = self.load_resources(doc, &font_resources);
+        let outer = font_dict.contains_key("Resources").then(|| {
+            let holder = holder_of_resources(font_dict, font_ref);
+            self.enter_resources(doc, &font_resources, holder).ok()
+        });
 
         // §9.6.5: a d1 glyph "shall be painted using the current fill
         // colour", and §8.7.4.1 names Tj among the operators a shading pattern
@@ -5108,7 +5166,7 @@ impl PageRenderer {
         let mut ink_coverage = (self.lays_ink() && !pattern_fill)
             .then(|| Pixmap::new(pixmap.width(), pixmap.height()))
             .flatten();
-        let ink_snap = self.blend_snapshot(pixmap, gs);
+        let ink_snap = self.blend_snapshot(pixmap, ALL_ROWS, gs);
         let mut stencil_coverage: Option<Pixmap> = if pattern_fill {
             Pixmap::new(pixmap.width(), pixmap.height())
         } else {
@@ -5120,7 +5178,7 @@ impl PageRenderer {
         // outline text; the glyph descriptions paint unmasked inside it (a
         // description starts from a graphics state of its own).
         let smask_snap = if paint_glyphs {
-            self.smask_snapshot(pixmap, gs)
+            self.smask_snapshot(pixmap, ALL_ROWS, gs)
         } else {
             None
         };
@@ -5183,6 +5241,8 @@ impl PageRenderer {
                                     let mut set_aside = None;
                                     if let Some(scratch) = mask {
                                         set_aside = self.cmyk_sidecar.take();
+                                        let _no_knockout =
+                                            super::text_rasterizer::TextKnockoutGuard::begin(false);
                                         let _ = self.render_type3_glyph(
                                             scratch,
                                             &data,
@@ -5222,8 +5282,8 @@ impl PageRenderer {
                                     let knockout =
                                         super::text_rasterizer::text_knockout_applies(gs);
                                     let glyph_box =
-                                        type3_glyph_device_box(font_dict, glyph_transform, pixmap)
-                                            .filter(|_| knockout);
+                                        type3_glyph_device_box(font_dict, glyph_transform, pixmap);
+                                    let glyph_box = glyph_box.filter(|_| knockout);
                                     if knockout && glyph_box.is_none() {
                                         self.report_type3_without_knockout(
                                             "its font declares no usable /FontBBox",
@@ -5242,6 +5302,8 @@ impl PageRenderer {
                                             glyph_box,
                                         )
                                     }) {
+                                        // It can be larger than its font says.
+                                        super::text_rasterizer::hold_text_knockout_backdrop(pixmap);
                                         let _ = self.render_type3_glyph(
                                             pixmap,
                                             &data,
@@ -5269,16 +5331,17 @@ impl PageRenderer {
             }
         }
 
-        self.fonts = saved_fonts;
-        self.color_spaces = saved_color_spaces;
+        if let Some(outer) = outer.flatten() {
+            self.leave_resources(outer);
+        }
 
         if let Some(scratch) = ink_coverage {
             let fill_side = !matches!(gs.render_mode, 1 | 5);
             let coverage = Self::extract_alpha_as_coverage(&scratch);
-            self.lay_process_ink(Some(&coverage), ink_snap.as_deref(), gs, doc, fill_side);
+            self.lay_process_ink(Some(&coverage), ink_snap.as_ref(), gs, doc, fill_side);
             self.mirror_spot_paint_into_sidecar_with_coverage(
                 Some(&coverage),
-                ink_snap.as_deref(),
+                ink_snap.as_ref(),
                 gs,
                 fill_side,
             );
@@ -5624,37 +5687,27 @@ impl PageRenderer {
             crate::rendering::paint_with_nonsep_blend(pixmap, mode, |scratch| {
                 result = self
                     .render_shading(scratch, name, transform, &normal, resources, doc, clip_mask);
+                ALL_ROWS
             });
             return result;
         }
         // Look up shading resource. Retain the full resolved object — for
         // mesh shadings (Types 4-7) the geometry lives in the object's
         // stream body, which `as_dict()` alone would drop.
-        let shading_obj = if let Object::Dictionary(res_dict) = resources {
-            if let Some(shading_res) = res_dict.get("Shading") {
-                let resolved = doc.resolve_object(shading_res)?;
-                if let Some(shadings) = resolved.as_dict() {
-                    if let Some(sh_obj) = shadings.get(name) {
-                        Some(doc.resolve_object(sh_obj)?)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+        let shadings = match resources {
+            Object::Dictionary(resources) => resources.get("Shading"),
+            _ => None,
         };
-
-        let Some(shading_obj) = shading_obj else {
+        let shadings = shadings.map(|s| doc.resolve_shared(s)).transpose()?;
+        let named = shadings
+            .as_ref()
+            .and_then(|shadings| shadings.as_dict()?.get(name));
+        let Some(named) = named else {
             log::debug!("Shading '{}' not found in resources", name);
             return Ok(());
         };
 
-        self.render_shading_object(pixmap, &shading_obj, transform, gs, doc, clip_mask)
+        self.render_shading_object(pixmap, (named, None), transform, gs, doc, clip_mask)
     }
 
     /// Paint an already-resolved shading object.
@@ -5735,24 +5788,40 @@ impl PageRenderer {
         Some(mask)
     }
 
+    /// Paints the shading that `named` is or refers to, of the pattern `pattern` if it is of
+    /// one. What is decoded for it counts toward what may be read in place: a function that no
+    /// object holds is read for each paint.
     fn render_shading_object(
         &self,
         pixmap: &mut Pixmap,
-        shading_obj: &Object,
+        shading: (&Object, Option<ObjectRef>),
         transform: Transform,
         gs: &GraphicsState,
         doc: &PdfDocument,
         clip_mask: Option<&tiny_skia::Mask>,
     ) -> Result<()> {
-        let mut shading = match shading_obj.as_dict() {
-            Some(d) => d.clone(),
-            None => {
-                log::debug!("shading object is not a dictionary");
-                return Ok(());
-            },
+        let before = crate::decoders::bytes_decoded();
+        let painted = self.paint_shading(pixmap, shading, transform, gs, doc, clip_mask);
+        self.in_place_budget
+            .take(crate::decoders::bytes_decoded() - before);
+        painted
+    }
+
+    fn paint_shading(
+        &self,
+        pixmap: &mut Pixmap,
+        (named, pattern): (&Object, Option<ObjectRef>),
+        transform: Transform,
+        gs: &GraphicsState,
+        doc: &PdfDocument,
+        clip_mask: Option<&tiny_skia::Mask>,
+    ) -> Result<()> {
+        let shading_obj = doc.resolve_shared(named)?;
+        let Some(stated) = shading_obj.as_dict() else {
+            log::debug!("shading object is not a dictionary");
+            return Ok(());
         };
-        Self::resolve_shading_geometry(&mut shading, doc);
-        let shading_obj = Some(shading_obj.clone());
+        let shading = Self::shading_geometry(stated, doc);
 
         // Table 78 (`docs/spec/pdf.md`:12997): a shading's own `/BBox` is "an
         // array of four numbers giving the left, bottom, right, and top
@@ -5793,7 +5862,13 @@ impl PageRenderer {
         // unmodified.
         let resolved_endpoints = if shading_type == 2 || shading_type == 3 {
             let extent = Self::shading_device_extent(&shading, shading_type, transform);
-            self.pipeline_resolve_shading_endpoints(&shading, gs, doc, extent)
+            self.shading_function((named, pattern), stated, doc)
+                .and_then(|function| {
+                    let space = stated.get("ColorSpace")?;
+                    self.pipeline_resolve_shading_endpoints(
+                        &shading, space, &function, gs, doc, extent,
+                    )
+                })
         } else {
             None
         };
@@ -5806,6 +5881,7 @@ impl PageRenderer {
                 gs,
                 clip_mask,
                 resolved_endpoints,
+                stated.contains_key("Function"),
             ),
             3 => self.render_radial_shading(
                 pixmap,
@@ -5814,6 +5890,7 @@ impl PageRenderer {
                 gs,
                 clip_mask,
                 resolved_endpoints,
+                stated.contains_key("Function"),
             ),
             1 | 4 | 5 | 6 | 7 => {
                 // Mesh (Types 4-7) and function-based (Type 1) shadings are
@@ -5824,13 +5901,10 @@ impl PageRenderer {
                 // colour-space resolution path via this closure so DeviceN /
                 // Separation / ICCBased colour spaces resolve identically to
                 // the axial/radial endpoints.
-                let shading_obj = match shading_obj.as_ref() {
-                    Some(o) => o,
-                    None => return Ok(()),
-                };
-                let resolved_cs = shading
+                let resolved_cs = stated
                     .get("ColorSpace")
-                    .and_then(|o| doc.resolve_object(o).ok());
+                    .and_then(|o| doc.resolve_shared(o).ok());
+                let function = self.shading_function((named, pattern), stated, doc);
                 // §11.6.2: a shading is one object, so its overlapping
                 // triangles or patches must not composite with each other at
                 // the constant alpha. Under alpha < 1 the mesh is painted
@@ -5857,11 +5931,13 @@ impl PageRenderer {
                     crate::rendering::mesh_shading::render_mesh_shading(
                         &mut scratch,
                         &shading,
-                        shading_obj,
+                        named,
+                        function.as_deref(),
                         shading_type,
                         transform,
                         doc,
                         clip_mask,
+                        &self.mesh_budget,
                         &resolve_color,
                     )?;
                     let paint = PixmapPaint {
@@ -5875,11 +5951,13 @@ impl PageRenderer {
                 crate::rendering::mesh_shading::render_mesh_shading(
                     pixmap,
                     &shading,
-                    shading_obj,
+                    named,
+                    function.as_deref(),
                     shading_type,
                     transform,
                     doc,
                     clip_mask,
+                    &self.mesh_budget,
                     &resolve_color,
                 )
             },
@@ -5890,8 +5968,74 @@ impl PageRenderer {
         }
     }
 
-    /// Read a shading dictionary's geometry entries through indirect
-    /// references, in place.
+    /// The function of the shading that `named` is or refers to, of the pattern `pattern` if
+    /// it is of one, and that states `stated`. It is read and prepared once a page, unless
+    /// all of these are written in place.
+    fn shading_function(
+        &self,
+        (named, pattern): (&Object, Option<ObjectRef>),
+        stated: &HashMap<String, Object>,
+        doc: &PdfDocument,
+    ) -> Option<Arc<ShadingFunction>> {
+        let function = stated.get("Function")?;
+        // The function first: many shadings may name it, and it is then kept once.
+        let holder = (function.as_reference().map(Holder::Itself))
+            .or_else(|| named.as_reference().map(Holder::Shading))
+            .or_else(|| pattern.map(Holder::Pattern));
+        let Some(holder) = holder else {
+            let is_paid = !self.in_place_budget.is_spent()
+                && self.in_place_budget.take(function.deep_size() as u64);
+            return is_paid
+                .then(|| ShadingFunction::read(function, doc, &self.in_place_room))
+                .flatten()
+                .map(Arc::new);
+        };
+        if let Some(known) = self.shading_functions.lock_or_recover().get(&holder) {
+            return known.clone();
+        }
+        let read = ShadingFunction::read(function, doc, &self.shading_room).map(Arc::new);
+        self.shading_functions
+            .lock_or_recover()
+            .insert(holder, read.clone());
+        read
+    }
+
+    /// The graphics state dictionary that `stated` is or refers to, of the pattern `pattern`
+    /// if it is of one; `None` when it does not load. It is read once a page, unless it and
+    /// the pattern are written in place.
+    fn ext_g_state(
+        &self,
+        stated: &Object,
+        pattern: Option<ObjectRef>,
+        doc: &PdfDocument,
+    ) -> Option<Arc<ParsedExtGState>> {
+        let holder =
+            (stated.as_reference().map(Holder::Itself)).or_else(|| pattern.map(Holder::Pattern));
+        let Some(holder) = holder else {
+            if !self.in_place_budget.take(stated.deep_size() as u64) {
+                return None;
+            }
+            let before = crate::decoders::bytes_decoded();
+            let read = parse_ext_g_state_inner(stated, doc).ok().map(Arc::new);
+            self.in_place_budget
+                .take(crate::decoders::bytes_decoded() - before);
+            return read;
+        };
+        if let Some(known) = self.ext_g_states.lock_or_recover().get(&holder) {
+            return known.clone();
+        }
+        let read = (!self.ext_g_state_room.is_spent())
+            .then(|| parse_ext_g_state_inner(stated, doc).ok())
+            .flatten()
+            .filter(|read| self.ext_g_state_room.take(read.held_bytes()))
+            .map(Arc::new);
+        self.ext_g_states
+            .lock_or_recover()
+            .insert(holder, read.clone());
+        read
+    }
+
+    /// The geometry entries of a shading dictionary, read through indirect references.
     ///
     /// ISO 32000-1:2008 §7.3.10: any object in a dictionary may be an
     /// indirect reference, and Tables 78, 80 and 81 do not make `/Coords`,
@@ -5902,10 +6046,13 @@ impl PageRenderer {
     /// `/Matrix` (Table 79) and a mesh shading's `/Decode` and bit depths
     /// (Tables 82–85), and for the numbers inside each of these arrays.
     /// `/Function` and `/ColorSpace` are resolved where they are used.
-    fn resolve_shading_geometry(
-        shading: &mut std::collections::HashMap<String, Object>,
+    ///
+    /// Nothing else is copied: a page may paint one shading at every operator, and the
+    /// dictionary may hold any number of other values.
+    fn shading_geometry(
+        shading: &HashMap<String, Object>,
         doc: &PdfDocument,
-    ) {
+    ) -> HashMap<String, Object> {
         const KEYS: [&str; 11] = [
             "ShadingType",
             "Coords",
@@ -5919,26 +6066,31 @@ impl PageRenderer {
             "BitsPerFlag",
             "VerticesPerRow",
         ];
-        let resolve = |key: &str, value: &mut Object| {
-            if matches!(value, Object::Reference(_)) {
-                match doc.resolve_object(value) {
-                    Ok(resolved) => *value = resolved,
-                    Err(e) => report_skipped(format!(
-                        "a shading's /{key} does not resolve ({e}); it is read as absent"
-                    )),
-                }
-            }
+        // The longest, a mesh's /Decode, has a pair for each coordinate and component. One
+        // pair more still shows as too many.
+        const MOST_NUMBERS: usize = 2 * (2 + crate::limits::MAX_COLOUR_COMPONENTS + 1);
+        let resolve = |key: &str, value: &Object| match doc.resolve_shared(value) {
+            Ok(resolved) => scalar_or_null(&resolved),
+            Err(e) => {
+                report_skipped(format!(
+                    "a shading's /{key} does not resolve ({e}); it is read as absent"
+                ));
+                Object::Null
+            },
         };
-        for key in KEYS {
-            if let Some(value) = shading.get_mut(key) {
-                resolve(key, value);
-                if let Object::Array(items) = value {
-                    for item in items {
-                        resolve(key, item);
-                    }
-                }
-            }
-        }
+        let entry = |key: &str| {
+            let value = shading.get(key)?;
+            let array = doc.resolve_shared(value).ok();
+            let value = match array.as_deref().and_then(Object::as_array) {
+                Some(items) => {
+                    let items = items.iter().take(MOST_NUMBERS);
+                    Object::Array(items.map(|item| resolve(key, item)).collect())
+                },
+                None => resolve(key, value),
+            };
+            Some((key.to_string(), value))
+        };
+        KEYS.into_iter().filter_map(entry).collect()
     }
 
     /// The length in device pixels over which an axial or radial shading's
@@ -5987,6 +6139,8 @@ impl PageRenderer {
     fn pipeline_resolve_shading_endpoints(
         &self,
         shading: &std::collections::HashMap<String, Object>,
+        space: &Object,
+        function: &ShadingFunction,
         gs: &GraphicsState,
         doc: &PdfDocument,
         device_extent: Option<f32>,
@@ -5995,8 +6149,7 @@ impl PageRenderer {
         // CS1, ...) or an inline Array ([/Separation ... funcRef]).
         // Resolve indirect references so the helper sees the final
         // shape.
-        let cs_obj = shading.get("ColorSpace")?;
-        let resolved_cs = doc.resolve_object(cs_obj).ok()?;
+        let resolved_cs = doc.resolve_shared(space).ok()?;
 
         // Per ISO 32000-1 §8.7.4.5.3, axial/radial shadings carry a
         // `/Domain` array on the shading dict (default `[0 1]`) that
@@ -6035,9 +6188,6 @@ impl PageRenderer {
         // "first sub-function's C0, last one's C1" shortcut could not: an
         // `/Encode [1 0 1 0]` reverses each sub-domain, so those two entries
         // are not the endpoints at all.
-        let func_obj = shading.get("Function")?;
-        let resolved_func = doc.resolve_object(func_obj).ok()?;
-
         // §8.7.4.5.3 defines the colour at parametric distance t by the
         // shading's function, not by two endpoint colours. A gradient is
         // only its endpoints when the function between them is monotonic,
@@ -6082,7 +6232,7 @@ impl PageRenderer {
         // took four times longer at 128 stops than at 33. The floor stays at
         // the 33 those pages were painted with; the cap bounds the gradient
         // shader's per-pixel stop search.
-        let (pieces, stitched) = Self::function_feature_count(&resolved_func, doc);
+        let (pieces, stitched) = function.features;
         let wanted = if stitched {
             (4 * (pieces + 1)).clamp(33, 1024)
         } else if pieces > 0 {
@@ -6094,14 +6244,8 @@ impl PageRenderer {
             .map(|px| (2.0 * px).ceil().clamp(33.0, 1024.0) as usize)
             .unwrap_or(wanted);
         let stop_count = wanted.min(visible);
-        let prepared = crate::rendering::mesh_shading::prepare_function(&resolved_func, doc);
         let colour_at = |x: f32| -> Option<(f32, f32, f32, f32)> {
-            let comps = crate::rendering::mesh_shading::eval_pdf_function(
-                &resolved_func,
-                doc,
-                &[x],
-                &prepared,
-            )?;
+            let comps = function.eval(&[x], doc)?;
             self.pipeline_resolve_components(
                 doc,
                 &self.color_spaces,
@@ -6120,14 +6264,13 @@ impl PageRenderer {
         // jumps fall unevenly between the stops, handing one colour part of
         // the other's share. Each jump gets two stops at its own position
         // instead, the colour just before it and the colour just after, which
-        // the gradient shader draws as a hard edge (as MuPDF, pdfium and
-        // poppler draw it).
+        // the gradient shader draws as a hard edge.
         let span = domain1 - domain0;
         let (lo, hi) = (f64::from(domain0.min(domain1)), f64::from(domain0.max(domain1)));
         let mut breaks = if stitched && span != 0.0 && span.is_finite() {
-            crate::rendering::mesh_shading::stitching_breakpoints(&resolved_func, doc, lo, hi)
+            function.breakpoints(doc, lo, hi)
         } else {
-            Vec::new()
+            Arc::default()
         };
         // More jumps than half-pixels along the axis cannot be drawn as
         // edges; the evenly spaced stops stand for them, as they always did.
@@ -6135,7 +6278,7 @@ impl PageRenderer {
             .map(|px| (2.0 * px).ceil().clamp(0.0, 1024.0) as usize)
             .unwrap_or(1024);
         if breaks.len() > break_cap {
-            breaks.clear();
+            breaks = Arc::default();
         }
         let t_of = |x: f64| ((x - f64::from(domain0)) / f64::from(span)) as f32;
         let mut break_ts: Vec<f32> = breaks.iter().map(|&x| t_of(x)).collect();
@@ -6181,54 +6324,6 @@ impl PageRenderer {
         Some(stops)
     }
 
-    /// How many distinct features a one-input shading function can have
-    /// across its domain, and whether it is a stitching function: the
-    /// `/Functions` count of a type 3 function (§7.10.4, `true`), the first
-    /// `/Size` of a type 0 sampled function (§7.10.2, `false`), the largest
-    /// of those across an array of functions, and `(0, false)` for the
-    /// smooth types (2 and 4).
-    fn function_feature_count(func: &Object, doc: &PdfDocument) -> (usize, bool) {
-        let Some(_nesting) = NestingGuard::enter("a shading function") else {
-            return (0, false);
-        };
-        match func {
-            Object::Array(items) => items
-                .iter()
-                .map(|f| match doc.resolve_object(f) {
-                    Ok(resolved) => Self::function_feature_count(&resolved, doc),
-                    Err(_) => (0, false),
-                })
-                .max()
-                .unwrap_or((0, false)),
-            _ => {
-                let Some(dict) = func.as_dict() else {
-                    return (0, false);
-                };
-                let entry = |key: &str| dict.get(key).and_then(|o| doc.resolve_object(o).ok());
-                match dict.get("FunctionType").and_then(|o| o.as_integer()) {
-                    Some(3) => (
-                        entry("Functions")
-                            .and_then(|f| f.as_array().map(|a| a.len()))
-                            .unwrap_or(0),
-                        true,
-                    ),
-                    Some(0) => (
-                        entry("Size")
-                            .and_then(|s| {
-                                s.as_array()
-                                    .and_then(|a| a.first())
-                                    .and_then(|o| o.as_integer())
-                            })
-                            .map(|n| n.max(0) as usize)
-                            .unwrap_or(0),
-                        false,
-                    ),
-                    _ => (0, false),
-                }
-            },
-        }
-    }
-
     /// Render axial (linear) gradient shading (Type 2).
     ///
     /// `resolved_endpoints`, when `Some`, supplies pre-resolved RGBA
@@ -6237,6 +6332,7 @@ impl PageRenderer {
     /// [`Self::pipeline_resolve_shading_endpoints`]. When `None`, the
     /// shading has no usable function and paints nothing rather than an
     /// invented ramp.
+    #[allow(clippy::too_many_arguments)]
     fn render_axial_shading(
         &self,
         pixmap: &mut Pixmap,
@@ -6245,6 +6341,7 @@ impl PageRenderer {
         gs: &GraphicsState,
         clip_mask: Option<&tiny_skia::Mask>,
         resolved_endpoints: Option<Vec<(f32, (f32, f32, f32, f32))>>,
+        has_function: bool,
     ) -> Result<()> {
         // Parse Coords [x0 y0 x1 y1]
         let coords = shading.get("Coords").and_then(|o| o.as_array());
@@ -6281,7 +6378,7 @@ impl PageRenderer {
         // Without a usable /Function (§8.7.4.5.3, Table 80) the shading
         // has no colour at any point, and nothing is painted.
         let Some(ramp) = shading_gradient_stops(resolved_endpoints) else {
-            log::warn!("{}", shading_unpainted_reason("axial", shading));
+            log::warn!("{}", shading_unpainted_reason("axial", has_function));
             return Ok(());
         };
 
@@ -6359,6 +6456,7 @@ impl PageRenderer {
     /// [`Self::pipeline_resolve_shading_endpoints`]. When `None`, the
     /// shading has no usable function and paints nothing rather than an
     /// invented ramp.
+    #[allow(clippy::too_many_arguments)]
     fn render_radial_shading(
         &self,
         pixmap: &mut Pixmap,
@@ -6367,6 +6465,7 @@ impl PageRenderer {
         gs: &GraphicsState,
         clip_mask: Option<&tiny_skia::Mask>,
         resolved_endpoints: Option<Vec<(f32, (f32, f32, f32, f32))>>,
+        has_function: bool,
     ) -> Result<()> {
         // Parse Coords [x0 y0 r0 x1 y1 r1]
         let coords = shading.get("Coords").and_then(|o| o.as_array());
@@ -6401,7 +6500,7 @@ impl PageRenderer {
 
         // As `render_axial_shading`: no usable /Function (Table 81), no paint.
         let Some(colours) = shading_ramp(resolved_endpoints) else {
-            log::warn!("{}", shading_unpainted_reason("radial", shading));
+            log::warn!("{}", shading_unpainted_reason("radial", has_function));
             return Ok(());
         };
 
@@ -6509,22 +6608,22 @@ impl PageRenderer {
     /// (pdf.md:15226) says a form's initial state "shall be inherited from
     /// the graphics state that is in effect at the time Do is invoked",
     /// with only the CTM, the /BBox clip and the q/Q bracket its own.
-    /// The stream dictionary of XObject `name` in `resources`.
-    fn xobject_dict(
+    /// The stream that is XObject `name` in `resources`.
+    fn xobject<'a>(
         &self,
-        name: &str,
-        resources: &Object,
+        name: &'a str,
+        resources: &'a Object,
         doc: &PdfDocument,
-    ) -> Option<std::collections::HashMap<String, Object>> {
-        let res_dict = resources.as_dict()?;
-        let xobj_entry = res_dict.get("XObject")?;
-        let xobjects_obj = doc.resolve_shared(xobj_entry).ok()?;
-        let xobjects = xobjects_obj.as_dict()?;
-        let xobj_ref_obj = xobjects.get(name)?;
-        match doc.resolve_object(xobj_ref_obj).ok()? {
-            Object::Stream { dict, .. } => Some(dict),
-            _ => None,
-        }
+    ) -> Option<crate::document::Resolved<'a>> {
+        let all = doc
+            .resolve_shared(resources.as_dict()?.get("XObject")?)
+            .ok()?;
+        let entry = all.into_entry(name)?;
+        let xobject = match entry.as_reference() {
+            Some(r) => crate::document::Resolved::Shared(doc.load_object_shared(r).ok()?),
+            None => entry,
+        };
+        matches!(*xobject, Object::Stream { .. }).then_some(xobject)
     }
 
     /// Whether an `/OC` entry hides its content under the current
@@ -6628,18 +6727,20 @@ impl PageRenderer {
                 if let Some(xobjects) = xobjects_obj.as_dict() {
                     if let Some(xobj_ref_obj) = xobjects.get(name) {
                         // Resolve reference if needed
-                        let xobj = doc.resolve_object(xobj_ref_obj)?;
+                        let xobj = doc.resolve_shared(xobj_ref_obj)?;
                         let xobj_ref = xobj_ref_obj.as_reference();
-                        log::debug!("Resolved XObject '{}' type: {:?}", name, xobj);
+                        log::debug!("Resolved XObject '{}' type: {:?}", name, *xobj);
                         // §8.9.5.4: an image its /OC hides shows its first
                         // alternate whose own /OC makes it visible.
                         let (xobj, xobj_ref) =
                             match self.visible_image_alternate(&xobj, resources, doc) {
-                                Some((alternate, r)) => (alternate, r),
+                                Some((alternate, r)) => {
+                                    (crate::document::Resolved::Shared(Arc::new(alternate)), r)
+                                },
                                 None => (xobj, xobj_ref),
                             };
 
-                        if let Object::Stream { ref dict, .. } = xobj {
+                        if let Object::Stream { dict, .. } = &*xobj {
                             // ISO 32000-1 Table 96 (`pdf.md:15271`) for forms and
                             // `pdf.md:14533` for images, in the same words:
                             // "Before the form is processed, its visibility shall
@@ -6765,7 +6866,7 @@ impl PageRenderer {
                                         // Decoded stream data
                                         let stream_data = match xobj_ref {
                                             Some(r) => self.form_stream(doc, &xobj, r)?,
-                                            None => Arc::new(xobj.decode_stream_data()?),
+                                            None => Arc::new(doc.stream_data_at(&xobj)?),
                                         };
 
                                         // Form XObjects can have their own Resources dictionary,
@@ -6789,9 +6890,6 @@ impl PageRenderer {
                                         let form_resources =
                                             resolved_form_resources.as_deref().unwrap_or(resources);
 
-                                        // Save current fonts and load form-specific fonts
-                                        let old_fonts = self.fonts.clone();
-                                        let old_cs = self.color_spaces.clone();
                                         // §8.10.1 (pdf.md:15226): the form's
                                         // initial graphics state is inherited
                                         // from the state in effect at `Do`.
@@ -6802,7 +6900,13 @@ impl PageRenderer {
                                             resources,
                                             form_resources,
                                         );
-                                        self.load_resources(doc, form_resources)?;
+                                        let outer = match &resolved_form_resources {
+                                            Some(own) => {
+                                                let holder = holder_of_resources(&dict, xobj_ref);
+                                                Some(self.enter_resources(doc, own, holder)?)
+                                            },
+                                            None => None,
+                                        };
 
                                         if let Err(e) = self.render_form_xobject(
                                             pixmap,
@@ -6822,9 +6926,9 @@ impl PageRenderer {
                                             ));
                                         }
 
-                                        // Restore caches
-                                        self.fonts = old_fonts;
-                                        self.color_spaces = old_cs;
+                                        if let Some(outer) = outer {
+                                            self.leave_resources(outer);
+                                        }
                                     },
                                     _ => {},
                                 }
@@ -6837,33 +6941,14 @@ impl PageRenderer {
         Ok(())
     }
 
-    /// The size in device pixels that an image drawn under `transform` occupies.
+    /// The device pixels an image drawn under `transform` covers, no more than `cap` a
+    /// side; `None` when the transform is not finite.
     ///
-    /// An image "shall be mapped to the unit square in user space (as are all
-    /// images)" (`docs/spec/pdf.md`:23985), so its painted extent is the length of
-    /// that square's two edge vectors under the CTM. One source sample per device
-    /// pixel is the most the rasteriser can represent, which makes this the
-    /// useful decode and resample target.
-    ///
-    /// The result is additionally capped by the surface: an image scaled far
-    /// past the page cannot show more detail than the page can hold. The
-    /// surface is the pixmap being painted, except inside a transparency group
-    /// drawn into a pixmap bounded to its footprint, where it is the parent's
-    /// size (`footprint_cap`): the cap bounds the work by what the page shows,
-    /// and a group's box is not the page — measured against the box, an image
-    /// with a soft mask finer than its samples was upsampled to a different
-    /// grid inside a group than outside one, and four plotted curves moved by
-    /// up to 93 levels along every edge. Returns `None` when the
-    /// transform is degenerate or non-finite, meaning "no useful bound".
-    fn device_footprint(&self, transform: Transform, pixmap: &Pixmap) -> Option<(u32, u32)> {
-        let cap = self
-            .footprint_cap
-            .unwrap_or((pixmap.width(), pixmap.height()));
-        Self::unit_square_footprint(transform, cap)
-    }
-
-    /// The device pixels the unit square covers under `transform`, no more than
-    /// `cap` a side; `None` when the transform is not finite.
+    /// Images are "mapped to the unit square in user space" (§8.9.5.2), so its extent is
+    /// the length of that square's two edges. A sample for each device pixel is the most
+    /// the rasteriser can show, and no more than the surface holds: `cap` is the pixmap's
+    /// size, but in a transparency group drawn into a pixmap of its own footprint, which
+    /// is not the page, its parent's (`footprint_cap`).
     pub(crate) fn unit_square_footprint(
         transform: Transform,
         (cap_w, cap_h): (u32, u32),
@@ -6976,8 +7061,6 @@ impl PageRenderer {
         mask_obj: Option<Object>,
         gs: &GraphicsState,
     ) -> Result<()> {
-        use crate::extractors::images::extract_image_from_xobject_at;
-
         // An image that cannot reach the canvas is decoded, resampled
         // and blitted to nothing.
         //
@@ -7006,13 +7089,98 @@ impl PageRenderer {
             }
         }
 
+        let intent = image_rendering_intent(xobject, &gs.rendering_intent);
+        let page = self
+            .footprint_cap
+            .unwrap_or((pixmap.width(), pixmap.height()));
+        // A transfer function is the graphics state's and not the image's.
+        let from = gs.transfer.is_none().then(|| {
+            let masks = [smask_obj.as_ref(), mask_obj.as_ref()];
+            PreparedFrom::of(obj_ref, transform, page, intent, &self.color_spaces, masks)
+        });
+        let from = from.flatten();
+        let kept = from
+            .as_ref()
+            .and_then(|from| self.prepared_images.find(from));
+        let prepared = match kept {
+            Some(prepared) => prepared,
+            None => {
+                // One drawn once is not kept.
+                let is_drawn_again = self.image_reads.has_seen(obj_ref);
+                if !self.image_reads.take(xobject, obj_ref, doc) {
+                    return Ok(());
+                }
+                let prepared = self.prepare_image(
+                    xobject, obj_ref, transform, doc, smask_obj, mask_obj, gs, intent, page,
+                )?;
+                let Some(prepared) = prepared.map(Arc::new) else {
+                    return Ok(());
+                };
+                let bytes = prepared.pixels.data().len();
+                if let Some(from) = from.filter(|_| {
+                    is_drawn_again
+                        && self.image_bytes_held.saturating_add(bytes) <= MAX_CACHED_IMAGE_BYTES
+                }) {
+                    let more = self.prepared_images.keep(from, &prepared);
+                    self.image_bytes_held = self.image_bytes_held.saturating_add_signed(more);
+                }
+                prepared
+            },
+        };
+
+        let interpolate = xobject
+            .as_dict()
+            .map(|d| Self::image_interpolate(d, doc))
+            .unwrap_or(false);
+        let pixels = prepared.pixels.as_ref();
+        let mut blit_transform =
+            image_unit_square_transform(transform, pixels.width(), pixels.height());
+        let mut paint =
+            pixmap_paint_for_image_blit(blit_transform, gs.fill_alpha, &gs.blend_mode, interpolate);
+        if prepared.is_to_size {
+            // The samples are the device's pixels: nothing is left to scale.
+            paint.quality = tiny_skia::FilterQuality::Nearest;
+            blit_transform = Transform::from_translate(blit_transform.tx, blit_transform.ty);
+        }
+        // Table 137's non-separable modes go through the in-tree
+        // compositor, as path paints do; tiny-skia's own versions of the
+        // four do not clip as the table's SetLum does.
+        if let Some(mode) = crate::rendering::pdf_blend_mode_is_nonseparable(&gs.blend_mode) {
+            paint.blend_mode = tiny_skia::BlendMode::SourceOver;
+            crate::rendering::paint_with_nonsep_blend(pixmap, mode, |scratch| {
+                scratch.draw_pixmap(0, 0, pixels, &paint, blit_transform, clip_mask);
+                rows_of_image(transform)
+            });
+        } else {
+            pixmap.draw_pixmap(0, 0, pixels, &paint, blit_transform, clip_mask);
+        }
+        Ok(())
+    }
+
+    /// The image of [`Self::render_image`] decoded, masked and, where it is drawn
+    /// smaller than it is stored, scaled down. `None` when it has no pixels.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_image(
+        &mut self,
+        xobject: &Object,
+        obj_ref: Option<ObjectRef>,
+        transform: Transform,
+        doc: &PdfDocument,
+        smask_obj: Option<Object>,
+        mask_obj: Option<Object>,
+        gs: &GraphicsState,
+        intent: crate::color::RenderingIntent,
+        page: (u32, u32),
+    ) -> Result<Option<PreparedImage>> {
+        use crate::extractors::images::extract_image_from_named_spaces_at;
+
         // Use robust image extractor to handle various formats and color spaces
-        let color_space_map = Arc::clone(&self.color_spaces);
+        let color_space_map = self.color_spaces.clone();
         // Tell the extractor how large this image will actually be painted, so
         // a format that can decode progressively (JPEG 2000) stops at the
         // resolution level that covers it instead of decoding samples that the
         // resampler below would immediately discard.
-        let target = self.device_footprint(transform, pixmap);
+        let target = Self::unit_square_footprint(transform, page);
         // Table 146: an /SMask with /Matte says the image's colours were
         // pre-blended with the matte colour, given in the image's own colour
         // space. The mask is read first so the extractor can undo the blend on
@@ -7029,7 +7197,6 @@ impl PageRenderer {
         // same colour spaces and rendering intent, decodes to the same
         // samples: it is decoded once a page. An image whose soft mask
         // carries a /Matte is decoded against that mask each time.
-        let intent = image_rendering_intent(xobject, &gs.rendering_intent);
         let mut smask_gray: Option<image::GrayImage> = None;
         let mut matte_undone_in_rgb = false;
         let decoded: Arc<DecodedImage> = if matte.is_some() {
@@ -7037,7 +7204,7 @@ impl PageRenderer {
             Arc::new({
                 if matte.is_some() {
                     if let Some(resolved) = &resolved_smask {
-                        smask_gray = extract_image_from_xobject_at(
+                        smask_gray = extract_image_from_named_spaces_at(
                             Some(doc),
                             resolved,
                             smask_obj.as_ref().and_then(|o| o.as_reference()),
@@ -7071,7 +7238,7 @@ impl PageRenderer {
                         matte_undone = unblend.applied;
                         img
                     },
-                    _ => extract_image_from_xobject_at(
+                    _ => extract_image_from_named_spaces_at(
                         Some(doc),
                         xobject,
                         obj_ref,
@@ -7109,9 +7276,7 @@ impl PageRenderer {
             let kept = key.and_then(|k| {
                 self.images_seen.get(&k).and_then(|all| {
                     all.iter()
-                        .find(|d| {
-                            d.intent == intent && same_spaces(&d.color_spaces, &color_space_map)
-                        })
+                        .find(|d| d.intent == intent && d.color_spaces.is(&color_space_map))
                         .map(|d| Arc::clone(&d.image))
                 })
             });
@@ -7119,7 +7284,7 @@ impl PageRenderer {
                 Some(decoded) => decoded,
                 None => {
                     crate::work::add(crate::work::Work::ImageDecodes, 1);
-                    let mut pdf = extract_image_from_xobject_at(
+                    let mut pdf = extract_image_from_named_spaces_at(
                         Some(doc),
                         xobject,
                         obj_ref,
@@ -7155,9 +7320,6 @@ impl PageRenderer {
         // constant 255 (which premultiplying leaves as it is), so the pixels
         // are those of expanding first; a unit test holds the two equal. The
         // device spaces convert to RGB per component (§8.6.4.2, §8.6.4.3).
-        let page = self
-            .footprint_cap
-            .unwrap_or((pixmap.width(), pixmap.height()));
         let pre_scaled = if mask_obj.is_none()
             && smask_obj.is_none()
             && gs.transfer.is_none()
@@ -7314,7 +7476,7 @@ impl PageRenderer {
             if let Some(resolved_smask) = &resolved_smask {
                 let smask_gray = match smask_gray.take() {
                     Some(gray) => Some(gray),
-                    None => extract_image_from_xobject_at(
+                    None => extract_image_from_named_spaces_at(
                         Some(doc),
                         resolved_smask,
                         smask_ref.as_reference(),
@@ -7356,17 +7518,6 @@ impl PageRenderer {
         };
 
         let image_transform = image_unit_square_transform(transform, src_w, src_h);
-        let interpolate = xobject
-            .as_dict()
-            .map(|d| Self::image_interpolate(d, doc))
-            .unwrap_or(false);
-        let mut paint = pixmap_paint_for_image_blit(
-            image_transform,
-            gs.fill_alpha,
-            &gs.blend_mode,
-            interpolate,
-        );
-
         // Fast path: SIMD pre-resize when the transform is a pure scale+translate and
         // the image is being downscaled.  fast_image_resize (AVX2/SSE4.1/NEON) resizes
         // to exact output dimensions; we then blit the already-correct pixels at the
@@ -7392,88 +7543,35 @@ impl PageRenderer {
         // Premultiplying here also puts the conversion *before* the resample,
         // which is the correct order — resampling straight alpha bleeds colour
         // across an alpha edge from pixels that contribute none.
-        let (blit_w, blit_h, blit_data, blit_transform) = if let Some(pre) = pre_scaled {
-            let (dst_w, dst_h, pixels, fast) = pre;
-            if fast {
-                // As the upright branch below: the samples are at the exact
-                // output size, so the blit is 1:1.
-                paint.quality = tiny_skia::FilterQuality::Nearest;
-                let t = Transform::from_translate(image_transform.tx, image_transform.ty);
-                (dst_w, dst_h, pixels, t)
-            } else {
-                #[cfg(test)]
-                BLIT_SOURCE_PIXELS.with(|n| n.set(n.get() + u64::from(dst_w) * u64::from(dst_h)));
-                let t = image_unit_square_transform(transform, dst_w, dst_h);
-                paint.quality = image_blit_quality(t, interpolate);
-                (dst_w, dst_h, pixels, t)
-            }
+        let (width, height, data, is_to_size) = if let Some(pre) = pre_scaled {
+            pre
         } else {
-            let mut rgba_raw = rgba_image.into_raw();
-            premultiply_rgba_in_place(&mut rgba_raw);
-            if let Some((dst_w, dst_h)) = upright_size {
-                let resized = resize_rgba(&rgba_raw, src_w, src_h, dst_w, dst_h);
-                if let Some(pixels) = resized {
-                    // SIMD pre-resize produced the exact output dimensions —
-                    // the subsequent blit is 1:1, so override to Nearest to
-                    // skip a second resampling pass.
-                    paint.quality = tiny_skia::FilterQuality::Nearest;
-                    let t = Transform::from_translate(image_transform.tx, image_transform.ty);
-                    (dst_w, dst_h, pixels, t)
-                } else {
-                    // fast_image_resize failed; fall back to tiny_skia
-                    // resampling with the helper's chosen quality.
-                    (src_w, src_h, rgba_raw, image_transform)
-                }
-            } else if let Some((dst_w, dst_h)) = turned_downscale_target(transform, src_w, src_h) {
-                // A turned, sheared or mirrored image drawn at fewer device
-                // pixels than it has samples: the rasteriser would sample it once
-                // per pixel and alias its detail away. Averaged down first to the
-                // extent its unit square covers (§8.9.5.2: the image is mapped to
-                // the unit square), never enlarged, it is blitted at about one
-                // sample per pixel — the area average the upright path above
-                // takes.
-                match resize_rgba(&rgba_raw, src_w, src_h, dst_w, dst_h) {
-                    Some(pixels) => {
-                        #[cfg(test)]
-                        BLIT_SOURCE_PIXELS
-                            .with(|n| n.set(n.get() + u64::from(dst_w) * u64::from(dst_h)));
-                        let t = image_unit_square_transform(transform, dst_w, dst_h);
-                        paint.quality = image_blit_quality(t, interpolate);
-                        (dst_w, dst_h, pixels, t)
-                    },
-                    None => (src_w, src_h, rgba_raw, image_transform),
-                }
-            } else {
-                // Rotated / sheared / upscaling path: let tiny_skia resample
-                // with the helper's chosen quality.
-                (src_w, src_h, rgba_raw, image_transform)
-            }
+            let mut straight = rgba_image.into_raw();
+            premultiply_rgba_in_place(&mut straight);
+            // A turned, sheared or mirrored image drawn at fewer device
+            // pixels than it has samples: the rasteriser would sample it once
+            // per pixel and alias its detail away. Averaged down first to the
+            // extent its unit square covers (§8.9.5.2: the image is mapped to
+            // the unit square), never enlarged, it is blitted at about one
+            // sample per pixel — the area average the upright path takes.
+            let scaled = match upright_size {
+                Some((w, h)) => {
+                    resize_rgba(&straight, src_w, src_h, w, h).map(|pixels| (w, h, pixels, true))
+                },
+                None => turned_downscale_target(transform, src_w, src_h).and_then(|(w, h)| {
+                    resize_rgba(&straight, src_w, src_h, w, h).map(|pixels| (w, h, pixels, false))
+                }),
+            };
+            // Otherwise the rasteriser scales it, with the quality the blit chooses.
+            scaled.unwrap_or((src_w, src_h, straight, false))
         };
-
-        if let Some(img_pixmap) = tiny_skia::IntSize::from_wh(blit_w, blit_h)
-            .and_then(|size| Pixmap::from_vec(blit_data, size))
-        {
-            // Table 137's non-separable modes go through the in-tree
-            // compositor, as path paints do; tiny-skia's own versions of the
-            // four do not clip as the table's SetLum does.
-            if let Some(mode) = crate::rendering::pdf_blend_mode_is_nonseparable(&gs.blend_mode) {
-                paint.blend_mode = tiny_skia::BlendMode::SourceOver;
-                crate::rendering::paint_with_nonsep_blend(pixmap, mode, |scratch| {
-                    scratch.draw_pixmap(
-                        0,
-                        0,
-                        img_pixmap.as_ref(),
-                        &paint,
-                        blit_transform,
-                        clip_mask,
-                    );
-                });
-            } else {
-                pixmap.draw_pixmap(0, 0, img_pixmap.as_ref(), &paint, blit_transform, clip_mask);
-            }
+        #[cfg(test)]
+        if !is_to_size && (width, height) != (src_w, src_h) {
+            BLIT_SOURCE_PIXELS.with(|n| n.set(n.get() + u64::from(width) * u64::from(height)));
         }
-
-        Ok(())
+        let pixels = tiny_skia::IntSize::from_wh(width, height)
+            .and_then(|size| Pixmap::from_vec(data, size));
+        Ok(pixels.map(|pixels| PreparedImage { pixels, is_to_size }))
     }
 
     /// Return CCITT parameters for an ImageMask stream, if present.
@@ -7684,7 +7782,7 @@ impl PageRenderer {
         let Some(group) = res_dict.get("Pattern") else {
             return Ok(Some(false));
         };
-        let group = doc.resolve_object(group)?;
+        let group = doc.resolve_shared(group)?;
         let Some(map) = group.as_dict() else {
             return Ok(Some(false));
         };
@@ -7793,7 +7891,7 @@ impl PageRenderer {
         let mut raw = if let Some(r) = obj_ref {
             doc.decode_stream_with_encryption(xobject, r)?
         } else {
-            xobject.decode_stream_data()?
+            doc.stream_data_at(xobject)?
         };
         // §7.4.1 Table 6: JBIG2Decode restores the samples, and the stream
         // decoder passes the bitstream through for the image path to decode.
@@ -7924,6 +8022,9 @@ impl PageRenderer {
             _ => false,
         };
 
+        if !self.image_reads.take(xobject, obj_ref, doc) {
+            return Ok(());
+        }
         let raw = Self::image_mask_samples(xobject, obj_ref, dict, (width, height), invert, doc)?;
 
         // When the fill colour is a shading pattern the stencil is not painted
@@ -8212,10 +8313,9 @@ impl PageRenderer {
     ) -> Result<()> {
         // §7.3.10: /Matrix and /BBox may be indirect (Table 95); every read
         // below expects direct arrays.
-        let resolved = with_direct_geometry(dict, doc);
-        let dict = &resolved;
+        let geometry = &direct_geometry(dict, doc);
         // Parse /Matrix from form dict (default: identity)
-        let form_matrix = if let Some(Object::Array(arr)) = dict.get("Matrix") {
+        let form_matrix = if let Some(Object::Array(arr)) = geometry.get("Matrix") {
             let get_f32 = |i: usize| -> f32 {
                 match arr.get(i) {
                     Some(Object::Real(v)) => *v as f32,
@@ -8252,20 +8352,17 @@ impl PageRenderer {
         // measured here writes it as one. Matching `as_dict()` against the
         // unresolved entry saw no group at all, so a group's blend mode,
         // alpha, isolation and knockout flags were all read off nothing.
-        let group_dict = dict
-            .get("Group")
-            .and_then(|g| doc.resolve_object(g).ok())
-            .and_then(|g| g.as_dict().cloned());
+        let group = dict.get("Group").and_then(|g| doc.resolve_shared(g).ok());
+        let group_dict = group.as_ref().and_then(|g| g.as_dict());
         let is_transparency_group = group_dict
             .as_ref()
             .map(|gd| gd.get("S").and_then(|s| s.as_name()) == Some("Transparency"))
             .unwrap_or(false);
 
         // Get form's /Resources (or fall back to parent resources)
-        let form_resources = if let Some(res) = dict.get("Resources") {
-            doc.resolve_object(res)?
-        } else {
-            parent_resources.clone()
+        let form_resources = match dict.get("Resources") {
+            Some(res) => doc.resolve_shared(res)?,
+            None => crate::document::Resolved::Borrowed(parent_resources),
         };
 
         // Parse form content stream
@@ -8374,7 +8471,7 @@ impl PageRenderer {
             // for one that covers most of the page anyway, and while the CMYK
             // sidecar is live, whose planes are indexed by page pixel.
             let bounds = if self.cmyk_sidecar.is_none() {
-                group_device_bounds(dict, combined_transform, pixmap.width(), pixmap.height())
+                group_device_bounds(geometry, combined_transform, pixmap.width(), pixmap.height())
             } else {
                 None
             };
@@ -8478,7 +8575,12 @@ impl PageRenderer {
             let bbox_clip = intersect_clips(
                 clip_to_bbox
                     .then(|| {
-                        form_bbox_clip_padded(dict, &group_pixmap, group_transform, bbox_clip_pad)
+                        form_bbox_clip_padded(
+                            geometry,
+                            &group_pixmap,
+                            group_transform,
+                            bbox_clip_pad,
+                        )
                     })
                     .flatten(),
                 group_caller_clip.as_ref(),
@@ -8523,7 +8625,7 @@ impl PageRenderer {
                     doc,
                     page_num,
                     &form_resources,
-                    bbox_clip.as_ref(),
+                    bbox_clip.as_ref().map(|(mask, _)| mask),
                     group_seed.as_ref(),
                 )
             } else {
@@ -8537,7 +8639,7 @@ impl PageRenderer {
                     doc,
                     page_num,
                     &form_resources,
-                    bbox_clip,
+                    bbox_clip.map(|(mask, _)| mask),
                     group_seed.as_ref(),
                 );
                 if two_pass {
@@ -8592,7 +8694,7 @@ impl PageRenderer {
                             doc,
                             page_num,
                             &form_resources,
-                            bbox_clip,
+                            bbox_clip.map(|(mask, _)| mask),
                             group_seed.as_ref(),
                         );
                         crate::extractors::warnings::discard_global_warnings_since(warnings);
@@ -8688,6 +8790,7 @@ impl PageRenderer {
                                 Transform::identity(),
                                 None,
                             );
+                            ((gy + cy) as f32, (gy + cy + ch) as f32)
                         });
                     } else {
                         pixmap.draw_pixmap(
@@ -8708,20 +8811,29 @@ impl PageRenderer {
             // Non-group form XObject: render directly, clipped to its /BBox.
             let bbox_clip = intersect_clips(
                 clip_to_bbox
-                    .then(|| form_bbox_clip_padded(dict, pixmap, combined_transform, bbox_clip_pad))
+                    .then(|| {
+                        form_bbox_clip_padded(geometry, pixmap, combined_transform, bbox_clip_pad)
+                    })
                     .flatten(),
                 caller_clip,
             );
-            self.execute_operators_clipped(
+            let bbox_clip = bbox_clip.map(|(mask, rows)| (Arc::new(mask), rows));
+            self.execute_operators_hooked(
                 pixmap,
                 combined_transform,
                 &operators,
                 doc,
                 page_num,
                 &form_resources,
-                bbox_clip,
+                bbox_clip.as_ref().map(|(mask, _)| Arc::clone(mask)),
                 inherited,
+                None,
             )?;
+            if let Some((mask, rows)) = bbox_clip {
+                if let Ok(mask) = Arc::try_unwrap(mask) {
+                    give_back_mask(mask, rows);
+                }
+            }
         }
 
         Ok(())
@@ -8778,10 +8890,11 @@ impl PageRenderer {
         width: u32,
         height: u32,
         gs: &GraphicsState,
-        draw: impl FnOnce(&TextRasterizer, &mut Pixmap, &GraphicsState, &HashMap<String, Arc<FontInfo>>),
+        draw: impl FnOnce(&TextRasterizer, &mut Pixmap, &GraphicsState, &Fonts),
     ) -> Option<tiny_skia::Mask> {
         let mut scratch = Pixmap::new(width, height)?;
         let cov_gs = Self::coverage_only_gs(gs);
+        let _no_knockout = super::text_rasterizer::TextKnockoutGuard::begin(false);
         draw(&self.text_rasterizer, &mut scratch, &cov_gs, &self.fonts);
         Some(tiny_skia::Mask::from_pixmap(scratch.as_ref(), tiny_skia::MaskType::Alpha))
     }
@@ -8822,6 +8935,7 @@ impl PageRenderer {
         // form XObject is the form's own dictionary (§8.7.2 NOTE 1, :12349).
         // The clip is already baked into `mask`: it is built by
         // `glyph_coverage_mask`, whose draw is handed the active clip.
+        super::text_rasterizer::hold_text_knockout_backdrop(pixmap);
         self.fill_with_tiling_pattern(
             pixmap,
             PatternShape::Mask(mask),
@@ -8863,7 +8977,7 @@ impl PageRenderer {
     fn paint_shading_pattern_through_mask(
         &mut self,
         pixmap: &mut Pixmap,
-        pattern_obj: &Object,
+        (pattern_obj, pattern_ref): (&Object, Option<ObjectRef>),
         base_transform: Transform,
         mask: &tiny_skia::Mask,
         gs: &GraphicsState,
@@ -8873,7 +8987,6 @@ impl PageRenderer {
         let Some(pdict) = pattern_obj.as_dict() else {
             return Ok(false);
         };
-        let pdict = &with_direct_geometry(pdict, doc);
         if pdict
             .get("PatternType")
             .and_then(|o| o.as_integer())
@@ -8885,7 +8998,8 @@ impl PageRenderer {
         let Some(shading_entry) = pdict.get("Shading") else {
             return Ok(false);
         };
-        let shading_obj = doc.resolve_object(shading_entry)?;
+        let source = (shading_entry, pattern_ref);
+        let shading_obj = doc.resolve_shared(shading_entry)?;
 
         // Table 76: the pattern's /ExtGState is "put into effect temporarily
         // while the shading pattern is painted". It applies to a copy, so the
@@ -8894,8 +9008,7 @@ impl PageRenderer {
         let pattern_gs;
         let gs = match pdict
             .get("ExtGState")
-            .and_then(|o| doc.resolve_object(o).ok())
-            .and_then(|o| crate::rendering::ext_gstate::parse_ext_g_state_inner(&o, doc).ok())
+            .and_then(|stated| self.ext_g_state(stated, pattern_ref, doc))
         {
             Some(parsed) => {
                 let mut own = gs.clone();
@@ -8920,7 +9033,7 @@ impl PageRenderer {
         // Table 77 (:12929): in a type 2 pattern the shading's coordinates are
         // in pattern space, so the pattern's own matrix rides on the base
         // transform rather than the CTM in force at the paint.
-        let m: Vec<f32> = pdict
+        let m: Vec<f32> = direct_geometry(pdict, doc)
             .get("Matrix")
             .and_then(|o| o.as_array())
             .map(|a| {
@@ -8950,8 +9063,11 @@ impl PageRenderer {
         if let Some(shading) = shading_obj.as_dict() {
             let background: Option<Vec<f32>> = shading
                 .get("Background")
-                .and_then(|o| doc.resolve_object(o).ok())
-                .and_then(|o| o.as_array().map(|a| a.to_vec()))
+                .and_then(|o| doc.resolve_shared(o).ok())
+                .and_then(|o| {
+                    let most = crate::limits::MAX_COLOUR_COMPONENTS;
+                    Some(o.as_array()?.iter().take(most).cloned().collect::<Vec<_>>())
+                })
                 .map(|a| {
                     a.iter()
                         .filter_map(|o| {
@@ -8966,7 +9082,7 @@ impl PageRenderer {
             let rgba = background.and_then(|comps| {
                 let cs = shading
                     .get("ColorSpace")
-                    .and_then(|o| doc.resolve_object(o).ok())?;
+                    .and_then(|o| doc.resolve_shared(o).ok())?;
                 self.pipeline_resolve_components(doc, &self.color_spaces, &cs, &comps, 1.0)
                     .map(|c| with_transfer(gs, c))
             });
@@ -8996,7 +9112,7 @@ impl PageRenderer {
                 opaque.blend_mode = "Normal".to_string();
                 self.render_shading_object(
                     &mut layer,
-                    &shading_obj,
+                    source,
                     shading_transform,
                     &opaque,
                     doc,
@@ -9020,6 +9136,7 @@ impl PageRenderer {
                                 Transform::identity(),
                                 Some(mask),
                             );
+                            ALL_ROWS
                         });
                     },
                     None => pixmap.draw_pixmap(
@@ -9042,17 +9159,18 @@ impl PageRenderer {
             crate::rendering::paint_with_nonsep_blend(pixmap, mode, |scratch| {
                 result = self.render_shading_object(
                     scratch,
-                    &shading_obj,
+                    source,
                     shading_transform,
                     &normal,
                     doc,
                     Some(mask),
                 );
+                ALL_ROWS
             });
             result?;
             return Ok(true);
         }
-        self.render_shading_object(pixmap, &shading_obj, shading_transform, gs, doc, Some(mask))?;
+        self.render_shading_object(pixmap, source, shading_transform, gs, doc, Some(mask))?;
         Ok(true)
     }
 
@@ -9068,7 +9186,7 @@ impl PageRenderer {
         page_num: usize,
         resources: &Object,
     ) -> Result<bool> {
-        let ink_snap = self.lays_ink().then(|| paint_snapshot(pixmap));
+        let ink_snap = self.lays_ink().then(|| Backdrop::of(pixmap, ALL_ROWS));
         let is_painted = self.paint_tiling_pattern(
             pixmap,
             shape,
@@ -9100,15 +9218,15 @@ impl PageRenderer {
                 .map(|_| ())
         };
         let fill_side = matches!(side, PaintSide::Fill);
-        let pattern = side.pattern_name(gs).and_then(|name| {
-            let all = doc
-                .resolve_object(resources.as_dict()?.get("Pattern")?)
-                .ok()?;
-            let stored = all.as_dict()?.get(name)?;
-            Some((doc.resolve_object(stored).ok()?, stored.as_reference()))
+        let stored = side.pattern_name(gs).and_then(|name| {
+            let all = resources.as_dict()?.get("Pattern")?;
+            doc.resolve_shared(all).ok()?.into_entry(name)
         });
+        let pattern = stored
+            .as_deref()
+            .and_then(|stored| Some((doc.resolve_shared(stored).ok()?, stored.as_reference())));
         let entry = |key: &str| {
-            doc.resolve_object(pattern.as_ref()?.0.as_dict()?.get(key)?)
+            doc.resolve_shared(pattern.as_ref()?.0.as_dict()?.get(key)?)
                 .ok()
         };
         let shading = entry("Shading");
@@ -9184,7 +9302,7 @@ impl PageRenderer {
         let Some(pattern_group) = res_dict.get("Pattern") else {
             return Ok(false);
         };
-        let pattern_group = doc.resolve_object(pattern_group)?;
+        let pattern_group = doc.resolve_shared(pattern_group)?;
         let Some(pattern_map) = pattern_group.as_dict() else {
             return Ok(false);
         };
@@ -9192,12 +9310,12 @@ impl PageRenderer {
             return Ok(false);
         };
         let pattern_ref = pattern_entry.as_reference();
-        let pattern_obj = doc.resolve_object(pattern_entry)?;
+        let pattern_obj = doc.resolve_shared(pattern_entry)?;
         let Some(pdict) = pattern_obj.as_dict() else {
             return Ok(false);
         };
         // §7.3.10: an indirect /Matrix or /BBox is the same value.
-        let pdict = &with_direct_geometry(pdict, doc);
+        let geometry = direct_geometry(pdict, doc);
 
         let pattern_type = pdict
             .get("PatternType")
@@ -9254,7 +9372,7 @@ impl PageRenderer {
             // own geometry is independent of it.
             return self.paint_shading_pattern_through_mask(
                 pixmap,
-                &pattern_obj,
+                (&pattern_obj, pattern_ref),
                 base_transform,
                 &coverage,
                 gs,
@@ -9278,7 +9396,7 @@ impl PageRenderer {
                 .or_else(|| o.as_real().map(|r| r as f32))
         };
         let read_array = |key: &str, n: usize| -> Option<Vec<f32>> {
-            let arr = pdict.get(key)?.as_array()?;
+            let arr = geometry.get(key)?.as_array()?;
             if arr.len() < n {
                 return None;
             }
@@ -9295,9 +9413,7 @@ impl PageRenderer {
         let step = |key: &str| {
             pdict
                 .get(key)
-                .and_then(|o| doc.resolve_object(o).ok())
-                .as_ref()
-                .and_then(num)
+                .and_then(|o| num(&*doc.resolve_shared(o).ok()?))
                 .filter(|v| v.is_finite() && *v != 0.0)
         };
         let (Some(x_step), Some(y_step)) = (step("XStep"), step("YStep")) else {
@@ -9307,12 +9423,9 @@ impl PageRenderer {
         let m = read_array("Matrix", 6).unwrap_or_else(|| vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let pattern_matrix = Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]);
 
-        // Own the pattern's resource dict before releasing the borrow on
-        // `pattern_obj` (needed again to decode the stream).
-        let pattern_resources = match pdict.get("Resources") {
-            Some(r) => doc.resolve_object(r)?,
-            None => resources.clone(),
-        };
+        let pattern_resources = doc.resolve_shared(pdict.get("Resources").unwrap_or(resources))?;
+        let own_resources = pdict.contains_key("Resources");
+        let resources_holder = holder_of_resources(pdict, pattern_ref);
 
         // Pattern space -> device.
         let t = base_transform.pre_concat(pattern_matrix);
@@ -9373,7 +9486,7 @@ impl PageRenderer {
         let stream_data = if let Some(r) = pattern_ref {
             doc.decode_stream_with_encryption(&pattern_obj, r)?
         } else {
-            pattern_obj.decode_stream_data()?
+            doc.stream_data_at(&pattern_obj)?
         };
         let cell_ops = match crate::content::with_inline_image_colour_spaces(
             &doc.inline_image_colour_space_components(Some(&pattern_resources)),
@@ -9382,6 +9495,8 @@ impl PageRenderer {
             Ok(ops) => ops,
             Err(_) => return Ok(false),
         };
+        // Not held while the patterns and forms it draws are drawn.
+        drop(stream_data);
         let mut cell = match Pixmap::new(cw, ch) {
             Some(p) => p,
             None => return Ok(false),
@@ -9392,9 +9507,9 @@ impl PageRenderer {
         // Render the cell with a fresh resource scope and no CMYK sidecar
         // (the sidecar is sized to the page pixmap, not this cell).
         let saved_sidecar = self.cmyk_sidecar.take();
-        let saved_fonts = self.fonts.clone();
-        let saved_cs = self.color_spaces.clone();
-        let _ = self.load_resources(doc, &pattern_resources);
+        let outer = own_resources
+            .then(|| self.enter_resources(doc, &pattern_resources, resources_holder))
+            .and_then(Result::ok);
         // §8.7.3.1: the cell's content is clipped to its /BBox. An
         // axis-aligned cell's pixmap *is* its box, but a rotated box sits
         // inside its device bounding rectangle, and content the pattern
@@ -9429,8 +9544,9 @@ impl PageRenderer {
             None,
         );
         self.pattern_depth -= 1;
-        self.fonts = saved_fonts;
-        self.color_spaces = saved_cs;
+        if let Some(outer) = outer {
+            self.leave_resources(outer);
+        }
         self.cmyk_sidecar = saved_sidecar;
         if render_res.is_err() {
             return Ok(false);
@@ -9594,9 +9710,9 @@ impl PageRenderer {
             && side.alpha(gs) >= 1.0
             && resources_set_a_blend_mode(&pattern_resources, doc);
         if cell_blends && tile_count <= MAX_BLENDING_TILES {
-            let saved_fonts = self.fonts.clone();
-            let saved_cs = self.color_spaces.clone();
-            let _ = self.load_resources(doc, &pattern_resources);
+            let outer = own_resources
+                .then(|| self.enter_resources(doc, &pattern_resources, resources_holder))
+                .and_then(Result::ok);
             self.pattern_depth += 1;
             let mut result = Ok(());
             for j in j_lo..=j_hi {
@@ -9638,8 +9754,9 @@ impl PageRenderer {
                 }
             }
             self.pattern_depth -= 1;
-            self.fonts = saved_fonts;
-            self.color_spaces = saved_cs;
+            if let Some(outer) = outer {
+                self.leave_resources(outer);
+            }
             result?;
             return Ok(true);
         }
@@ -9699,7 +9816,8 @@ impl PageRenderer {
         match crate::rendering::pdf_blend_mode_is_nonseparable(&gs.blend_mode) {
             Some(mode) => {
                 crate::rendering::paint_with_nonsep_blend(pixmap, mode, |scratch| {
-                    tile(scratch, tiny_skia::BlendMode::SourceOver)
+                    tile(scratch, tiny_skia::BlendMode::SourceOver);
+                    ALL_ROWS
                 });
             },
             None => tile(pixmap, tile_paint.blend_mode),
@@ -9712,9 +9830,14 @@ impl PageRenderer {
     /// [`Self::apply_smask_after_paint`] with the snapshot to modulate
     /// the painted contribution by the soft mask. Returns `None` when
     /// the gs has no soft mask, so the caller takes the no-op branch.
-    fn smask_snapshot(&self, pixmap: &Pixmap, gs: &GraphicsState) -> Option<Vec<u8>> {
+    fn smask_snapshot(
+        &self,
+        pixmap: &Pixmap,
+        rows: DeviceRows,
+        gs: &GraphicsState,
+    ) -> Option<Backdrop> {
         if gs.smask.is_some() {
-            Some(paint_snapshot(pixmap))
+            Some(Backdrop::of(pixmap, rows))
         } else {
             None
         }
@@ -9809,12 +9932,13 @@ impl PageRenderer {
     fn cmyk_compose_snapshot(
         &self,
         pixmap: &Pixmap,
+        rows: DeviceRows,
         gs: &GraphicsState,
         doc: &PdfDocument,
         fill_side: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Backdrop> {
         if self.cmyk_compose_active(gs, doc, fill_side) {
-            Some(paint_snapshot(pixmap))
+            Some(Backdrop::of(pixmap, rows))
         } else {
             None
         }
@@ -9847,9 +9971,10 @@ impl PageRenderer {
     fn cmyk_sidecar_snapshot(
         &self,
         pixmap: &Pixmap,
+        rows: DeviceRows,
         gs: &GraphicsState,
         fill_side: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Backdrop> {
         self.cmyk_sidecar.as_ref()?;
         // The paint's own ink is laid instead.
         if self.lays_ink() {
@@ -9863,7 +9988,7 @@ impl PageRenderer {
         if !has_cmyk {
             return None;
         }
-        Some(paint_snapshot(pixmap))
+        Some(Backdrop::of(pixmap, rows))
     }
 
     /// After a CMYK paint (opaque or transparent), write updated CMYK
@@ -9885,7 +10010,7 @@ impl PageRenderer {
     fn mirror_cmyk_paint_into_sidecar(
         &mut self,
         pixmap: &Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         gs: &GraphicsState,
         doc: &PdfDocument,
         fill_side: bool,
@@ -9952,10 +10077,9 @@ impl PageRenderer {
             Some(s) => s.cmyk_mut(),
             None => return,
         };
-        debug_assert_eq!(post.len(), snapshot.len());
         debug_assert_eq!(post.len(), plane.len());
 
-        for px in 0..(post.len() / 4) {
+        for px in snapshot.pixels() {
             let off = px * 4;
             let painted = post[off] != snapshot[off]
                 || post[off + 1] != snapshot[off + 1]
@@ -10048,9 +10172,7 @@ impl PageRenderer {
         let (w, h) = sidecar.dims();
         let mut mask = tiny_skia::Mask::new(w, h)?;
         guarded_mask_fill_path(&mut mask, path, fill_rule, true, transform);
-        // One pixel for anti-aliasing, and one to spare.
-        let rows = super::device_box(path.bounds(), transform, 2.0)
-            .map_or((f32::NEG_INFINITY, f32::INFINITY), |(_, top, _, bottom)| (top, bottom));
+        let rows = rows_of_fill(path, transform);
         let marked = pixels_of_rows(rows, w as usize, h as usize);
         let mut levels = mask.take();
         debug_assert!(
@@ -10096,13 +10218,7 @@ impl PageRenderer {
             clip,
             self.options.thin_lines_at_least_one_pixel,
         )?;
-        // The outline reaches half a line width past the path, and at a mitered
-        // join up to the miter limit times that; stroke adjustment (§10.6.5) and
-        // the thinnest line take a pixel or two more.
-        let reach =
-            gs.line_width.abs() * super::device_stretch(transform) * gs.miter_limit.max(1.0);
-        let rows = super::device_box(path.bounds(), transform, 3.0 + reach)
-            .map_or((f32::NEG_INFINITY, f32::INFINITY), |(_, top, _, bottom)| (top, bottom));
+        let rows = rows_of_stroke(path, transform, gs);
         Some(Self::extract_rows_as_coverage(&scratch, rows))
     }
 
@@ -10163,9 +10279,16 @@ impl PageRenderer {
         let adjusted = super::path_rasterizer::adjusted_stroke(path, transform, gs);
         let (path, transform, width, dash) = match &adjusted {
             Some((p, w, scale)) => {
-                (p, Transform::identity(), *w, super::path_rasterizer::stroke_dash(gs, *scale))
+                let device = Transform::identity();
+                let dash = super::path_rasterizer::stroke_dash(gs, *scale, p, *w, device);
+                (p, device, *w, dash)
             },
-            None => (path, transform, gs.line_width, super::path_rasterizer::stroke_dash(gs, 1.0)),
+            None => (
+                path,
+                transform,
+                gs.line_width,
+                super::path_rasterizer::stroke_dash(gs, 1.0, path, gs.line_width, transform),
+            ),
         };
         let stroke = tiny_skia::Stroke {
             width,
@@ -10336,7 +10459,7 @@ impl PageRenderer {
     #[allow(clippy::too_many_arguments)]
     fn accumulate_text_clip_tj(
         &self,
-        accum: &mut Option<Pixmap>,
+        accum: &mut Option<(Pixmap, DeviceRows)>,
         width: u32,
         height: u32,
         text: &[u8],
@@ -10346,26 +10469,29 @@ impl PageRenderer {
         doc: &PdfDocument,
     ) {
         if accum.is_none() {
-            *accum = Pixmap::new(width, height);
+            *accum = clear_pixmap(width, height).map(|scratch| (scratch, NO_ROWS));
         }
-        let Some(scratch) = accum.as_mut() else {
+        let Some((scratch, rows)) = accum.as_mut() else {
             return;
         };
         let cov_gs = Self::coverage_only_gs(gs);
         // Coverage raster is permitted to fail silently — the visible-paint
         // call for the same show already surfaces any real error, and a
         // missing silhouette simply means no clip contribution.
-        let _ = self.text_rasterizer.render_text(
-            scratch,
-            text,
-            transform,
-            &cov_gs,
-            None,
-            resources,
-            doc,
-            None,
-            &self.fonts,
-        );
+        let inked = rows_inked_by(|| {
+            let _ = self.text_rasterizer.render_text(
+                scratch,
+                text,
+                transform,
+                &cov_gs,
+                None,
+                resources,
+                doc,
+                None,
+                &self.fonts,
+            );
+        });
+        *rows = both_rows(*rows, inked);
     }
 
     /// WS1.5b — `TJ` positioning-array counterpart of
@@ -10373,7 +10499,7 @@ impl PageRenderer {
     #[allow(clippy::too_many_arguments)]
     fn accumulate_text_clip_tj_array(
         &self,
-        accum: &mut Option<Pixmap>,
+        accum: &mut Option<(Pixmap, DeviceRows)>,
         width: u32,
         height: u32,
         array: &[crate::content::operators::TextElement],
@@ -10383,23 +10509,47 @@ impl PageRenderer {
         doc: &PdfDocument,
     ) {
         if accum.is_none() {
-            *accum = Pixmap::new(width, height);
+            *accum = clear_pixmap(width, height).map(|scratch| (scratch, NO_ROWS));
         }
-        let Some(scratch) = accum.as_mut() else {
+        let Some((scratch, rows)) = accum.as_mut() else {
             return;
         };
         let cov_gs = Self::coverage_only_gs(gs);
-        let _ = self.text_rasterizer.render_tj_array(
-            scratch,
-            array,
-            transform,
-            &cov_gs,
-            None,
-            resources,
-            doc,
-            None,
-            &self.fonts,
-        );
+        let inked = rows_inked_by(|| {
+            let _ = self.text_rasterizer.render_tj_array(
+                scratch,
+                array,
+                transform,
+                &cov_gs,
+                None,
+                resources,
+                doc,
+                None,
+                &self.fonts,
+            );
+        });
+        *rows = both_rows(*rows, inked);
+    }
+
+    /// The rows the glyphs that `show` draws can mark, when a paint needs the page as
+    /// it was; they are laid out for it once more and not painted.
+    fn rows_of_text(
+        &self,
+        page: &mut Pixmap,
+        gs: &GraphicsState,
+        doc: &PdfDocument,
+        show: impl FnOnce(&TextRasterizer, &mut Pixmap, &GraphicsState),
+    ) -> DeviceRows {
+        let needs_backdrop = self.cmyk_sidecar.is_some()
+            || gs.smask.is_some()
+            || gs.fill_overprint
+            || self.cmyk_compose_active(gs, doc, true);
+        if !needs_backdrop {
+            return NO_ROWS;
+        }
+        let mut plain = gs.clone();
+        plain.blend_mode = "Normal".to_string();
+        rows_to_be_inked_by(|| show(&self.text_rasterizer, page, &plain))
     }
 
     /// Rasterise the text-show coverage for a single `Tj` / `'` / `"`
@@ -10470,8 +10620,13 @@ impl PageRenderer {
     }
 
     /// What is under the next paint, when its blend mode asks for it.
-    fn blend_snapshot(&self, pixmap: &Pixmap, gs: &GraphicsState) -> Option<Vec<u8>> {
-        (self.lays_ink() && gs.blend_mode != "Normal").then(|| paint_snapshot(pixmap))
+    fn blend_snapshot(
+        &self,
+        pixmap: &Pixmap,
+        rows: DeviceRows,
+        gs: &GraphicsState,
+    ) -> Option<Backdrop> {
+        (self.lays_ink() && gs.blend_mode != "Normal").then(|| Backdrop::of(pixmap, rows))
     }
 
     /// Lay the ink of a paint in the current colour on the process planes, and
@@ -10480,7 +10635,7 @@ impl PageRenderer {
     fn lay_process_ink(
         &mut self,
         coverage: Option<&Coverage>,
-        backdrop: Option<&[u8]>,
+        backdrop: Option<&Backdrop>,
         gs: &GraphicsState,
         doc: &PdfDocument,
         fill_side: bool,
@@ -10512,7 +10667,7 @@ impl PageRenderer {
         &mut self,
         ink: [Option<f32>; PROCESS_LANES],
         coverage: &Coverage,
-        backdrop: Option<&[u8]>,
+        backdrop: Option<&Backdrop>,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
@@ -10556,7 +10711,7 @@ impl PageRenderer {
     ) -> bool {
         let held = |name: &str| {
             let patterns = doc
-                .resolve_object(resources.as_dict()?.get("Pattern")?)
+                .resolve_shared(resources.as_dict()?.get("Pattern")?)
                 .ok()?;
             patterns.as_dict()?.get(name).map(|_| ())
         };
@@ -10570,7 +10725,7 @@ impl PageRenderer {
     fn lay_drawn_ink(
         &mut self,
         drawn: &Pixmap,
-        backdrop: &[u8],
+        backdrop: &Backdrop,
         gs: &GraphicsState,
         fill_side: bool,
         what: Option<&str>,
@@ -10617,7 +10772,7 @@ impl PageRenderer {
         &mut self,
         every: Option<f32>,
         coverage: &Coverage,
-        backdrop: Option<&[u8]>,
+        backdrop: Option<&Backdrop>,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
@@ -10660,7 +10815,7 @@ impl PageRenderer {
         transform: Transform,
         gs: &GraphicsState,
         is_filled: bool,
-        backdrop: Option<&[u8]>,
+        backdrop: Option<&Backdrop>,
         resources: &Object,
         doc: &PdfDocument,
         clip: Option<&tiny_skia::Mask>,
@@ -10702,6 +10857,15 @@ impl PageRenderer {
         }
     }
 
+    /// What `draw` gives, which draws an image once more for its ink: that is counted apart
+    /// from the draws of its picture.
+    fn read_for_its_ink<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> T {
+        std::mem::swap(&mut self.image_reads, &mut self.image_ink_reads);
+        let drawn = draw(self);
+        std::mem::swap(&mut self.image_reads, &mut self.image_ink_reads);
+        drawn
+    }
+
     /// Where a stencil mask marks the page (§8.9.6.2).
     fn stencil_coverage(
         &mut self,
@@ -10715,18 +10879,20 @@ impl PageRenderer {
         let (w, h) = self.cmyk_sidecar.as_ref()?.dims();
         let mut scratch = Pixmap::new(w, h)?;
         // A stencil that cannot be drawn has been reported by its paint.
-        self.render_image_mask(
-            &mut scratch,
-            stencil,
-            obj_ref,
-            transform,
-            doc,
-            0,
-            clip,
-            &Self::coverage_only_gs(gs),
-            Transform::identity(),
-            &Object::Dictionary(Default::default()),
-        )
+        self.read_for_its_ink(|renderer| {
+            renderer.render_image_mask(
+                &mut scratch,
+                stencil,
+                obj_ref,
+                transform,
+                doc,
+                0,
+                clip,
+                &Self::coverage_only_gs(gs),
+                Transform::identity(),
+                &Object::Dictionary(Default::default()),
+            )
+        })
         .ok()?;
         Some(Self::extract_alpha_as_coverage(&scratch))
     }
@@ -10736,7 +10902,7 @@ impl PageRenderer {
     fn lay_image_xobject_ink(
         &mut self,
         pixmap: &Pixmap,
-        before: &[u8],
+        before: &Backdrop,
         name: &str,
         transform: Transform,
         gs: &GraphicsState,
@@ -10764,7 +10930,7 @@ impl PageRenderer {
     fn lay_image_ink(
         &mut self,
         pixmap: &Pixmap,
-        before: &[u8],
+        before: &Backdrop,
         image: (&str, &Object, Option<ObjectRef>),
         transform: Transform,
         gs: &GraphicsState,
@@ -10781,6 +10947,9 @@ impl PageRenderer {
         };
         let (columns, rows) = (area.x1 - area.x0, area.y1 - area.y0);
         let boxed_clip = clip.map(|clip| crop_mask(clip, area.x0, area.y0, columns, rows));
+        if !self.image_ink_reads.take(image.1, image.2, doc) {
+            return;
+        }
         let (planes, coverage) = match super::separation_renderer::image_ink_planes(
             doc,
             image,
@@ -10799,21 +10968,22 @@ impl PageRenderer {
                 };
                 let (name, stream, obj_ref) = image;
                 let mask = |key: &str| stream.as_dict()?.get(key).cloned();
+                // This reading has been counted above.
+                let counted = std::mem::take(&mut self.image_reads);
+                let result = self.render_image(
+                    &mut drawn,
+                    stream,
+                    obj_ref,
+                    transform,
+                    doc,
+                    clip,
+                    mask("SMask"),
+                    mask("Mask"),
+                    &Self::alone_gs(gs),
+                );
+                self.image_reads = counted;
                 // An image that cannot be drawn has been reported by its paint.
-                if self
-                    .render_image(
-                        &mut drawn,
-                        stream,
-                        obj_ref,
-                        transform,
-                        doc,
-                        clip,
-                        mask("SMask"),
-                        mask("Mask"),
-                        &Self::alone_gs(gs),
-                    )
-                    .is_ok()
-                {
+                if result.is_ok() {
                     let what = format!("image '{name}'");
                     let holds_inks = super::separation_renderer::image_holds_inks(
                         stream,
@@ -10838,7 +11008,7 @@ impl PageRenderer {
         planes: &[Option<Vec<u8>>],
         coverage: &[u8],
         area: Option<PixelRect>,
-        before: &[u8],
+        before: &Backdrop,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
@@ -10898,7 +11068,7 @@ impl PageRenderer {
     fn lay_shading_ink(
         &mut self,
         pixmap: &Pixmap,
-        before: &[u8],
+        before: &Backdrop,
         name: &str,
         transform: Transform,
         gs: &GraphicsState,
@@ -10906,8 +11076,13 @@ impl PageRenderer {
         doc: &PdfDocument,
         clip: Option<&tiny_skia::Mask>,
     ) -> Result<()> {
-        let entry = |of: &Object, key: &str| doc.resolve_object(of.as_dict()?.get(key)?).ok();
-        let Some(shading) = entry(resources, "Shading").and_then(|all| entry(&all, name)) else {
+        let shadings = resources
+            .as_dict()
+            .and_then(|resources| doc.resolve_shared(resources.get("Shading")?).ok());
+        let shading = shadings
+            .as_deref()
+            .and_then(|all| doc.resolve_shared(all.as_dict()?.get(name)?).ok());
+        let Some(shading) = shading else {
             return Ok(());
         };
         let alone = Self::alone_gs(gs);
@@ -10929,13 +11104,12 @@ impl PageRenderer {
     /// The inks the components of a shading's colour space are tints of, in
     /// their order; `None` for a space of another kind.
     fn inks_of_shading(&self, shading: &Object, doc: &PdfDocument) -> Option<Vec<String>> {
-        let mut space = doc
-            .resolve_object(shading.as_dict()?.get("ColorSpace")?)
+        let space = doc
+            .resolve_shared(shading.as_dict()?.get("ColorSpace")?)
             .ok()?;
-        if let Some(named) = space.as_name().and_then(|name| self.color_spaces.get(name)) {
-            space = named.clone();
-        }
-        super::separation_renderer::inks_of_space(&space, &self.color_spaces, doc)
+        let named = space.as_name().and_then(|name| self.color_spaces.get(name));
+        let space = named.unwrap_or(&space);
+        super::separation_renderer::inks_of_space(space, &self.color_spaces, doc)
     }
 
     /// The tints a shading in the colour space of `inks` gives each ink, and
@@ -11070,36 +11244,40 @@ impl PageRenderer {
                                         .map(|o| matches!(o, Object::Boolean(true)))
                                         .unwrap_or(false);
                                     if is_image_mask {
-                                        let _ = self.render_image_mask(
-                                            &mut scratch,
-                                            &xobj,
-                                            xobj_ref,
-                                            transform,
-                                            doc,
-                                            0,
-                                            clip_mask,
-                                            &cov_gs,
-                                            // Coverage rasterisation only —
-                                            // this path measures the stencil's
-                                            // ink, so a pattern fill would be
-                                            // irrelevant to it.
-                                            Transform::identity(),
-                                            &Object::Dictionary(Default::default()),
-                                        );
+                                        let _ = self.read_for_its_ink(|renderer| {
+                                            renderer.render_image_mask(
+                                                &mut scratch,
+                                                &xobj,
+                                                xobj_ref,
+                                                transform,
+                                                doc,
+                                                0,
+                                                clip_mask,
+                                                &cov_gs,
+                                                // Coverage rasterisation only —
+                                                // this path measures the stencil's
+                                                // ink, so a pattern fill would be
+                                                // irrelevant to it.
+                                                Transform::identity(),
+                                                &Object::Dictionary(Default::default()),
+                                            )
+                                        });
                                     } else {
                                         let smask = dict.get("SMask").cloned();
                                         let mask = dict.get("Mask").cloned();
-                                        let _ = self.render_image(
-                                            &mut scratch,
-                                            &xobj,
-                                            xobj_ref,
-                                            transform,
-                                            doc,
-                                            clip_mask,
-                                            smask,
-                                            mask,
-                                            &cov_gs,
-                                        );
+                                        let _ = self.read_for_its_ink(|renderer| {
+                                            renderer.render_image(
+                                                &mut scratch,
+                                                &xobj,
+                                                xobj_ref,
+                                                transform,
+                                                doc,
+                                                clip_mask,
+                                                smask,
+                                                mask,
+                                                &cov_gs,
+                                            )
+                                        });
                                     }
                                 } else {
                                     // The paints of a form lay their own ink.
@@ -11134,41 +11312,44 @@ impl PageRenderer {
         // does.
         let res_dict = resources.as_dict()?;
         let shadings_obj = res_dict.get("Shading")?;
-        let shadings = doc.resolve_object(shadings_obj).ok()?;
+        let shadings = doc.resolve_shared(shadings_obj).ok()?;
         let shadings_dict = shadings.as_dict()?;
         let sh_obj = shadings_dict.get(name)?;
-        let shading = doc.resolve_object(sh_obj).ok()?;
+        let shading = doc.resolve_shared(sh_obj).ok()?;
         let shading_dict = shading.as_dict()?;
 
         // Get /ColorSpace (Name | Array).
         let cs_obj = shading_dict.get("ColorSpace")?;
-        let cs_resolved = doc.resolve_object(cs_obj).ok()?;
+        let cs_resolved = doc.resolve_shared(cs_obj).ok()?;
 
         // The CS might be a Name pointing into the page Resources
         // ColorSpace dict. Walk it to its array form so
         // `extract_paint_spot_inks` can match against the
         // `/Separation` / `/DeviceN` head.
-        let cs_array_object: Object = if let Some(cs_name) = cs_resolved.as_name() {
+        let (cs_dict_resolved, of_name);
+        let cs_array_object: &Object = if let Some(cs_name) = cs_resolved.as_name() {
             let cs_dict_obj = res_dict.get("ColorSpace")?;
-            let cs_dict_resolved = doc.resolve_object(cs_dict_obj).ok()?;
+            cs_dict_resolved = doc.resolve_shared(cs_dict_obj).ok()?;
             let cs_dict = cs_dict_resolved.as_dict()?;
             let named = cs_dict.get(cs_name)?;
-            doc.resolve_object(named).ok()?
+            of_name = doc.resolve_shared(named).ok()?;
+            &of_name
         } else {
-            cs_resolved
+            &cs_resolved
         };
 
         // Extract the function's /C0 endpoint (used for constant
         // gradients; for Type 2 functions this is the value at
         // /Domain[0]).
         let func_obj = shading_dict.get("Function")?;
-        let func_resolved = doc.resolve_object(func_obj).ok()?;
+        let func_resolved = doc.resolve_shared(func_obj).ok()?;
         let func_dict = func_resolved.as_dict()?;
         // Table 39: /C0 defaults to [0.0].
         let c0_components: Vec<f32> = match func_dict.get("C0") {
             Some(c0_obj) => c0_obj
                 .as_array()?
                 .iter()
+                .take(crate::limits::MAX_COLOUR_COMPONENTS)
                 .map(|o| match o {
                     Object::Real(v) => *v as f32,
                     Object::Integer(v) => *v as f32,
@@ -11180,7 +11361,7 @@ impl PageRenderer {
 
         // Dispatch through the existing spot-extractor.
         let inks = crate::rendering::sidecar::extract_paint_spot_inks(
-            &cs_array_object,
+            cs_array_object,
             &c0_components,
             doc,
         );
@@ -11229,7 +11410,7 @@ impl PageRenderer {
     fn apply_cmyk_compose_after_paint_with_coverage(
         &mut self,
         pixmap: &mut Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         coverage: Option<&[u8]>,
         gs: &GraphicsState,
         doc: &PdfDocument,
@@ -11278,11 +11459,8 @@ impl PageRenderer {
         // Rows with no coverage are skipped whole (see the diff-driven
         // sibling): the per-pixel scan of the full page after every
         // painting operator is what made an overprinting page slow.
-        let row_bytes = (pixmap.width() as usize * 4).max(4);
         let dest = pixmap.data_mut();
-        for row in 0..dest.len().div_ceil(row_bytes) {
-            let r0 = row * row_bytes;
-            let r1 = (r0 + row_bytes).min(dest.len());
+        for Range { start: r0, end: r1 } in snapshot.byte_rows() {
             if coverage[r0 / 4..r1 / 4].iter().all(|&c| c == 0) {
                 continue;
             }
@@ -11305,7 +11483,7 @@ impl PageRenderer {
                 // Where nothing lies under the paint (an isolated group's
                 // clear backdrop), the source shows as it is: the blend is
                 // weighted by the backdrop's alpha, (1 - αb)·Cs + αb·B.
-                let backdrop_alpha = snapshot.get(off + 3).map_or(1.0, |&a| a as f32 / 255.0);
+                let backdrop_alpha = snapshot[off + 3] as f32 / 255.0;
                 let [bc, bm, by, bk] = {
                     // B(Cb, Cs) takes the backdrop's colour, not its ink
                     // premultiplied by its alpha.
@@ -11359,7 +11537,7 @@ impl PageRenderer {
     fn apply_cmyk_compose_after_paint(
         &mut self,
         pixmap: &mut Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         gs: &GraphicsState,
         doc: &PdfDocument,
         fill_side: bool,
@@ -11417,12 +11595,8 @@ impl PageRenderer {
         // pixel. Under /OP the page is snapshotted and rescanned after
         // every painting operator, so on a 2363x3721 page with a few
         // hundred operators the per-pixel scan alone took seconds.
-        let row_bytes = (pixmap.width() as usize * 4).max(4);
         let dest = pixmap.data_mut();
-        debug_assert_eq!(dest.len(), snapshot.len());
-        for row in 0..dest.len().div_ceil(row_bytes) {
-            let r0 = row * row_bytes;
-            let r1 = (r0 + row_bytes).min(dest.len());
+        for Range { start: r0, end: r1 } in snapshot.byte_rows() {
             if dest[r0..r1] == snapshot[r0..r1] {
                 continue;
             }
@@ -11518,7 +11692,7 @@ impl PageRenderer {
                 // Where nothing lies under the paint (an isolated group's
                 // clear backdrop), the source shows as it is: the blend is
                 // weighted by the backdrop's alpha, (1 - αb)·Cs + αb·B.
-                let backdrop_alpha = snapshot.get(off + 3).map_or(1.0, |&a| a as f32 / 255.0);
+                let backdrop_alpha = snapshot[off + 3] as f32 / 255.0;
                 let [bc, bm, by, bk] = {
                     // B(Cb, Cs) takes the backdrop's colour, not its ink
                     // premultiplied by its alpha.
@@ -11572,6 +11746,24 @@ impl PageRenderer {
         }
     }
 
+    /// The process ink an overprinting paint finds at a pixel: `ink` of the planes, and on
+    /// the page that is shown, the ink of the colour seen there (`px`) where that is of a
+    /// paint the process planes do not hold, as a spot colour's is ([`backdrop_ink`]). The
+    /// plates have a lane for it, and keep the process inks apart.
+    fn overprint_backdrop(
+        &self,
+        transform: Option<&std::sync::Arc<crate::color::Transform>>,
+        ink: &[u8],
+        px: &[u8],
+    ) -> [f32; 4] {
+        match transform {
+            Some(transform) if !self.force_cmyk_sidecar => {
+                backdrop_ink(&InkTransform(Some(transform.clone())), ink, px)
+            },
+            _ => [ink[0], ink[1], ink[2], ink[3]].map(|v| f32::from(v) / 255.0),
+        }
+    }
+
     /// Take a snapshot of `pixmap` when the graphics state has the
     /// overprint parameter active for the targeted side. Used by
     /// [`Self::apply_overprint_after_paint`] to recover the pre-paint
@@ -11587,11 +11779,12 @@ impl PageRenderer {
     fn overprint_snapshot(
         &self,
         pixmap: &Pixmap,
+        rows: DeviceRows,
         gs: &GraphicsState,
         fill_side: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Backdrop> {
         if source_for_overprint(gs, fill_side, &self.color_spaces).is_some() {
-            Some(paint_snapshot(pixmap))
+            Some(Backdrop::of(pixmap, rows))
         } else {
             None
         }
@@ -11622,7 +11815,7 @@ impl PageRenderer {
     fn apply_overprint_after_paint_with_coverage(
         &mut self,
         pixmap: &mut Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         coverage: Option<&[u8]>,
         gs: &GraphicsState,
         doc: &PdfDocument,
@@ -11636,6 +11829,10 @@ impl PageRenderer {
         let Some(source) = source_for_overprint(gs, fill_side, &self.color_spaces) else {
             return;
         };
+        if source.class == SourceCsClass::SeparationOrDeviceN {
+            // Shown as painted, in the alternate space: see `apply_overprint_after_paint`.
+            return;
+        }
         let opm = gs.overprint_mode;
         let alpha_g = if fill_side {
             gs.fill_alpha
@@ -11672,11 +11869,8 @@ impl PageRenderer {
         // Rows with no coverage are skipped whole (see the diff-driven
         // sibling): the per-pixel scan of the full page after every
         // painting operator is what made an overprinting page slow.
-        let row_bytes = (pixmap.width() as usize * 4).max(4);
         let dest = pixmap.data_mut();
-        for row in 0..dest.len().div_ceil(row_bytes) {
-            let r0 = row * row_bytes;
-            let r1 = (r0 + row_bytes).min(dest.len());
+        for Range { start: r0, end: r1 } in snapshot.byte_rows() {
             if coverage[r0 / 4..r1 / 4].iter().all(|&c| c == 0) {
                 continue;
             }
@@ -11691,14 +11885,15 @@ impl PageRenderer {
                 // How much of the pixel the page had painted before this
                 // paint: less than all of it on a page group painted onto
                 // transparency (§11.4.7).
-                let backdrop_alpha = snapshot.get(off + 3).map_or(1.0, |&a| a as f32 / 255.0);
+                let backdrop_alpha = snapshot[off + 3] as f32 / 255.0;
 
                 // Backdrop CMYK from sidecar.
                 let plane = self.cmyk_sidecar.as_ref().expect("checked above").cmyk();
-                let dc = plane[off] as f32 / 255.0;
-                let dm = plane[off + 1] as f32 / 255.0;
-                let dy = plane[off + 2] as f32 / 255.0;
-                let dk_existing = plane[off + 3] as f32 / 255.0;
+                let [dc, dm, dy, dk_existing] = self.overprint_backdrop(
+                    icc_transform.as_ref(),
+                    &plane[off..off + 4],
+                    &snapshot[off..off + 4],
+                );
 
                 // §11.7.4.3 per-channel CompatibleOverprint composed with α.
                 let a_b = backdrop_alpha;
@@ -11739,7 +11934,6 @@ impl PageRenderer {
                 plane[off + 3] = (mk.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
-        let _ = snapshot;
     }
 
     /// Snapshot the pixmap when the sidecar is active AND the current
@@ -11758,9 +11952,10 @@ impl PageRenderer {
     fn cmyk_sidecar_snapshot_for_rgb_paint(
         &self,
         pixmap: &Pixmap,
+        rows: DeviceRows,
         gs: &GraphicsState,
         fill_side: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Backdrop> {
         self.cmyk_sidecar.as_ref()?;
         // The paint's own ink is laid instead.
         if self.lays_ink() {
@@ -11776,7 +11971,7 @@ impl PageRenderer {
             // must NOT double-touch the sidecar.
             return None;
         }
-        Some(paint_snapshot(pixmap))
+        Some(Backdrop::of(pixmap, rows))
     }
 
     /// Say once a page that its colours are separated without the press profile
@@ -11849,7 +12044,7 @@ impl PageRenderer {
     fn mirror_rgb_paint_into_sidecar(
         &mut self,
         pixmap: &Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         gs: &GraphicsState,
         doc: &PdfDocument,
         fill_side: bool,
@@ -11889,10 +12084,9 @@ impl PageRenderer {
             Some(s) => s.cmyk_mut(),
             None => return,
         };
-        debug_assert_eq!(post.len(), snapshot.len());
         debug_assert_eq!(post.len(), plane.len());
 
-        for px in 0..(post.len() / 4) {
+        for px in snapshot.pixels() {
             let off = px * 4;
             let painted = post[off] != snapshot[off]
                 || post[off + 1] != snapshot[off + 1]
@@ -11932,7 +12126,7 @@ impl PageRenderer {
     fn mirror_rgb_paint_into_sidecar_with_coverage(
         &mut self,
         pixmap: &Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         coverage: Option<&[u8]>,
         gs: &GraphicsState,
         doc: &PdfDocument,
@@ -11971,7 +12165,7 @@ impl PageRenderer {
             .as_mut()
             .expect("checked above")
             .cmyk_mut();
-        for px in 0..(plane.len() / 4) {
+        for px in snapshot.pixels() {
             let cov = coverage[px];
             if cov == 0 {
                 continue;
@@ -11992,7 +12186,6 @@ impl PageRenderer {
             plane[off + 2] = (my.clamp(0.0, 1.0) * 255.0).round() as u8;
             plane[off + 3] = (mk.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
-        let _ = snapshot;
     }
 
     /// Coverage-aware mirror of opaque CMYK paints into the sidecar.
@@ -12001,7 +12194,7 @@ impl PageRenderer {
     fn mirror_cmyk_paint_into_sidecar_with_coverage(
         &mut self,
         pixmap: &Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         coverage: Option<&[u8]>,
         gs: &GraphicsState,
         doc: &PdfDocument,
@@ -12046,7 +12239,7 @@ impl PageRenderer {
             .as_mut()
             .expect("checked above")
             .cmyk_mut();
-        for px in 0..(plane.len() / 4) {
+        for px in snapshot.pixels() {
             let cov = coverage[px];
             if cov == 0 {
                 continue;
@@ -12066,7 +12259,6 @@ impl PageRenderer {
             plane[off + 2] = (my.clamp(0.0, 1.0) * 255.0).round() as u8;
             plane[off + 3] = (mk.clamp(0.0, 1.0) * 255.0).round() as u8;
         }
-        let _ = snapshot;
         let _ = doc;
     }
 
@@ -12125,7 +12317,7 @@ impl PageRenderer {
     fn mirror_spot_paint_into_sidecar_with_coverage(
         &mut self,
         coverage: Option<&Coverage>,
-        backdrop: Option<&[u8]>,
+        backdrop: Option<&Backdrop>,
         gs: &GraphicsState,
         fill_side: bool,
     ) {
@@ -12215,7 +12407,7 @@ impl PageRenderer {
     fn apply_overprint_after_paint(
         &mut self,
         pixmap: &mut Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         gs: &GraphicsState,
         doc: &PdfDocument,
         fill_side: bool,
@@ -12231,17 +12423,19 @@ impl PageRenderer {
         // alternate as the current colour space for Table 149 — the "any
         // process colour space" row, `B = c_s`.
         //
-        // With no CMYK sidecar the composite pixmap IS the group colour space,
-        // and it is RGB, so the rasteriser has already written the correct
-        // alternate-space colour and there is nothing left to compose. Applying
-        // Table 149 row 3 here instead preserves the backdrop on all four
-        // process lanes with no spot lane in existence to receive `c_s`, which
-        // erases the paint outright: two scholarly pages painting body text in
-        // `[/Separation /Black <ICCBased N=3> …]` under `/OP true /op true
-        // /OPM 1` rendered blank, at coverage 0.00009 and 0.00286, where MuPDF,
-        // pdfium, poppler and Ghostscript all paint them.
-        //
-        // **`OtherProcess` bails out too, and for a stronger reason (see below.)**
+        // The pixmap is such an additive surface, with an output intent and its
+        // ink planes or without: §8.6.6.4, "For an additive device such as a
+        // computer display, a Separation colour space never applies a process
+        // colorant directly; it always reverts to the alternate colour space."
+        // The rasteriser has written that colour. Table 149 row 3 keeps the
+        // backdrop on all four process lanes, which no pixel shows the spot
+        // lane beside: composed here it erased the paint, body text in
+        // `[/Separation /Black …]` under `/OP true /op true`. The process lanes
+        // are as that row leaves them, and the spot lanes have their own mirror.
+        if source.class == SourceCsClass::SeparationOrDeviceN {
+            return;
+        }
+        // `OtherProcess` is left as painted where there are no ink planes.
         //
         // §8.6.7 (`pdf.md:12088`), one sentence: "If overprinting is not
         // supported, the value of the overprint parameter shall be ignored."
@@ -12263,12 +12457,7 @@ impl PageRenderer {
         // class — it produces real plates, overprinting *is* supported there,
         // and `tests/test_separation_compatible_overprint.rs` pins that surface
         // byte-exact through `render_separations`.
-        if self.cmyk_sidecar.is_none()
-            && matches!(
-                source.class,
-                SourceCsClass::SeparationOrDeviceN | SourceCsClass::OtherProcess
-            )
-        {
+        if self.cmyk_sidecar.is_none() && source.class == SourceCsClass::OtherProcess {
             return;
         }
         let opm = gs.overprint_mode;
@@ -12330,12 +12519,8 @@ impl PageRenderer {
         // pixel. Under /OP the page is snapshotted and rescanned after
         // every painting operator, so on a 2363x3721 page with a few
         // hundred operators the per-pixel scan alone took seconds.
-        let row_bytes = (pixmap.width() as usize * 4).max(4);
         let dest = pixmap.data_mut();
-        debug_assert_eq!(dest.len(), snapshot.len());
-        for row in 0..dest.len().div_ceil(row_bytes) {
-            let r0 = row * row_bytes;
-            let r1 = (r0 + row_bytes).min(dest.len());
+        for Range { start: r0, end: r1 } in snapshot.byte_rows() {
             if dest[r0..r1] == snapshot[r0..r1] {
                 continue;
             }
@@ -12398,12 +12583,12 @@ impl PageRenderer {
                 // the sidecar is None.
                 let (dc, dm, dy, dk_existing) =
                     if let Some(plane) = self.cmyk_sidecar.as_ref().map(CmykSidecar::cmyk) {
-                        (
-                            plane[off] as f32 / 255.0,
-                            plane[off + 1] as f32 / 255.0,
-                            plane[off + 2] as f32 / 255.0,
-                            plane[off + 3] as f32 / 255.0,
-                        )
+                        let [c, m, y, k] = self.overprint_backdrop(
+                            icc_transform.as_ref(),
+                            &plane[off..off + 4],
+                            &snapshot[off..off + 4],
+                        );
+                        (c, m, y, k)
                     } else {
                         // Ink over the paper: a pixel's colour is
                         // premultiplied by its alpha, and the paper shows
@@ -12480,7 +12665,7 @@ impl PageRenderer {
     fn apply_smask_after_paint(
         &mut self,
         pixmap: &mut Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         spot_snapshot: Option<&[u8]>,
         gs: &GraphicsState,
         doc: &PdfDocument,
@@ -12538,7 +12723,7 @@ impl PageRenderer {
     fn apply_smask_after_paint_inner(
         &mut self,
         pixmap: &mut Pixmap,
-        snapshot: &[u8],
+        snapshot: &Backdrop,
         spot_snapshot: Option<&[u8]>,
         smask: &crate::content::graphics_state::SoftMaskForm,
         doc: &PdfDocument,
@@ -12557,10 +12742,10 @@ impl PageRenderer {
         let needs_spot_lanes = spot_snapshot.is_some() && self.cmyk_sidecar.is_some();
         // Where this paint landed. The pre-fill of a /BC backdrop and the
         // composite below only read those pixels.
-        let paint_bounds = if needs_spot_lanes || snapshot.len() != pixmap.data().len() {
+        let paint_bounds = if needs_spot_lanes {
             Some([0, 0, w as usize, h as usize])
         } else {
-            touched_bounds(pixmap.data(), snapshot, w as usize, h as usize)
+            snapshot.touched_bounds(pixmap)
         };
         // §11.6.5.2: the mask is fixed when `gs` sets it, by its group and the
         // CTM then, so every paint under it reads the same mask. A page keeps
@@ -12577,12 +12762,8 @@ impl PageRenderer {
                 && m.size == (w, h)
                 && m.smask_depth == self.smask_depth
                 && m.fallback_resources.as_ref().is_none_or(|f| f == resources)
-                && same_spaces(&m.color_spaces, &self.color_spaces)
-                && m.fonts.len() == self.fonts.len()
-                && self
-                    .fonts
-                    .iter()
-                    .all(|(k, f)| m.fonts.get(k).is_some_and(|g| Arc::ptr_eq(f, g)))
+                && m.color_spaces.is(&self.color_spaces)
+                && self.fonts.are_named_as_in(&m.fonts)
         };
         let covers = |m: &KeptSoftMask| match (m.filled, paint_bounds) {
             (None, _) => true,
@@ -12612,14 +12793,14 @@ impl PageRenderer {
         let (mask_store, painted_nothing) = if let Some(found) = reused {
             found
         } else {
-            let fonts_kept = self.fonts.clone();
+            let fonts_kept = self.fonts.by_name();
             crate::work::add(crate::work::Work::SoftMaskRenders, 1);
             let mut mask_pixmap = match Pixmap::new(w, h) {
                 Some(p) => p,
                 None => {
                     // Allocation failed — restore the snapshot to avoid
                     // emitting an unmasked paint.
-                    pixmap.data_mut().copy_from_slice(snapshot);
+                    snapshot.restore(pixmap);
                     return Ok(());
                 },
             };
@@ -12631,7 +12812,7 @@ impl PageRenderer {
             let form_obj = match doc.load_object(smask.form_ref) {
                 Ok(o) => o,
                 Err(_) => {
-                    pixmap.data_mut().copy_from_slice(snapshot);
+                    snapshot.restore(pixmap);
                     return Ok(());
                 },
             };
@@ -12645,7 +12826,7 @@ impl PageRenderer {
                     (dict.clone(), data)
                 },
                 _ => {
-                    pixmap.data_mut().copy_from_slice(snapshot);
+                    snapshot.restore(pixmap);
                     return Ok(());
                 },
             };
@@ -12753,19 +12934,23 @@ impl PageRenderer {
                         filled = (y1 - y0) * (x1 - x0);
                     }
                     #[cfg(test)]
-                    SMASK_BACKDROP_PIXELS_SKIPPED.fetch_add(
-                        ((w * h) as usize - filled) as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    SMASK_BACKDROP_PIXELS_SKIPPED.with(|skipped| {
+                        skipped.set(skipped.get() + ((w * h) as usize - filled) as u64);
+                    });
                     #[cfg(not(test))]
                     let _ = filled;
                 }
             }
 
-            let form_resources_obj = form_dict
+            let own_resources = form_dict
                 .get("Resources")
-                .and_then(|r| doc.resolve_object(r).ok())
-                .unwrap_or_else(|| resources.clone());
+                .and_then(|r| doc.resolve_shared(r).ok());
+            let form_resources_obj = own_resources.as_deref().unwrap_or(resources);
+            // The names in the group's content are those of its own resources (§7.8.3).
+            let outer_resources = own_resources.as_deref().and_then(|own| {
+                let holder = holder_of_resources(&form_dict, Some(smask.form_ref));
+                self.enter_resources(doc, own, holder).ok()
+            });
 
             // Render the form using the page's base transform: §11.6.5.2
             // mandates the mask be evaluated in the device space in effect
@@ -12831,7 +13016,7 @@ impl PageRenderer {
                 mask_transform,
                 doc,
                 page_num,
-                &form_resources_obj,
+                form_resources_obj,
                 // A soft-mask group is evaluated in its own initial state
                 // (§11.6.5.2), not the state that set the /SMask — so neither the
                 // invoking graphics state nor the clip in force at the `gs` applies.
@@ -12867,7 +13052,7 @@ impl PageRenderer {
                             mask_transform,
                             doc,
                             page_num,
-                            &form_resources_obj,
+                            form_resources_obj,
                             None,
                             None,
                         );
@@ -12878,6 +13063,9 @@ impl PageRenderer {
                     // surface as it stands, as before the default backdrop.
                     None => true,
                 };
+            if let Some(outer) = outer_resources {
+                self.leave_resources(outer);
+            }
             if painted_nothing && !self.empty_smask_reported {
                 self.empty_smask_reported = true;
                 doc.push_structured_warning(crate::extractors::warnings::Warning {
@@ -12962,23 +13150,26 @@ impl PageRenderer {
         let mask_data = mask_store.as_slice();
         let dest = pixmap.data_mut();
         debug_assert_eq!(mask_data.len(), dest.len());
-        debug_assert_eq!(snapshot.len(), dest.len());
 
         // §11.3.3 + §11.7.3: the SMask alpha is a single shape/opacity
         // value per pixel that applies to BOTH process and spot colour
         // components. Compute the per-pixel mask alpha once, then
         // attenuate the visible pixmap (RGB+α) AND, when the sidecar
         // is allocated, every spot lane against its pre-mirror
-        // snapshot.
-        let pixel_count = dest.len() / 4;
+        // snapshot. Where the paint cannot have marked a pixel nothing
+        // is attenuated.
+        let marked = snapshot.pixels();
+        #[cfg(test)]
+        SMASK_PIXELS_SKIPPED
+            .with(|skipped| skipped.set(skipped.get() + (dest.len() / 4 - marked.len()) as u64));
 
         // The spot lanes are the only consumer of `mask_alpha` beyond
         // this loop, and they exist only when the CMYK sidecar is allocated.
         // Without it, a pixel the paint never touched needs no work at all —
         // see the skip below — and the vector need not be built.
         let mut mask_alpha: Vec<f32> =
-            Vec::with_capacity(if needs_spot_lanes { pixel_count } else { 0 });
-        for px in 0..pixel_count {
+            Vec::with_capacity(if needs_spot_lanes { marked.len() } else { 0 });
+        for px in marked.clone() {
             let off = px * 4;
 
             // **The paint did not reach this pixel, so the blend is the
@@ -13004,7 +13195,7 @@ impl PageRenderer {
             // renderer's output bit-identical.
             if !needs_spot_lanes && dest[off..off + 4] == snapshot[off..off + 4] {
                 #[cfg(test)]
-                SMASK_PIXELS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SMASK_PIXELS_SKIPPED.with(|skipped| skipped.set(skipped.get() + 1));
                 continue;
             }
 
@@ -13053,12 +13244,11 @@ impl PageRenderer {
             // doesn't — fixed at page setup) the comparison would be
             // unsafe; debug-assert it stays in sync.
             let (pre_spots, pre_ink) = pre_spots.split_at(spots.len());
-            let plane_size = pixel_count;
+            let plane_size = dest.len() / 4;
             let plane_count = spots.len() / plane_size;
             for plane_idx in 0..plane_count {
                 let base = plane_idx * plane_size;
-                for px in 0..plane_size {
-                    let m = mask_alpha[px];
+                for (px, &m) in marked.clone().zip(&mask_alpha) {
                     let inv_m = 1.0 - m;
                     let post = spots[base + px] as f32;
                     let pre = pre_spots[base + px] as f32;
@@ -13067,7 +13257,12 @@ impl PageRenderer {
                 }
             }
             // The process planes of a render that makes plates, likewise.
-            for (i, (ink, &pre)) in sidecar.cmyk_mut().iter_mut().zip(pre_ink).enumerate() {
+            let inks = sidecar.cmyk_mut().iter_mut().zip(pre_ink);
+            for (i, (ink, &pre)) in inks
+                .skip(marked.start * 4)
+                .take(marked.len() * 4)
+                .enumerate()
+            {
                 let m = mask_alpha[i / 4];
                 let blended = m * f32::from(*ink) + (1.0 - m) * f32::from(pre);
                 *ink = blended.clamp(0.0, 255.0).round() as u8;
@@ -13310,11 +13505,11 @@ impl PageRenderer {
                         if let Object::Stream { ref dict, .. } = n_stream_obj {
                             // §7.3.10: /BBox and /Matrix may be indirect;
                             // the fit and the clip read them direct.
-                            let dict = &with_direct_geometry(dict, doc);
+                            let dict = &*with_direct_geometry(dict, doc);
                             let ap_data = if let Some(r) = n_entry.as_reference() {
                                 doc.decode_stream_with_encryption(&n_stream_obj, r)?
                             } else {
-                                n_stream_obj.decode_stream_data()?
+                                doc.stream_data_at(&n_stream_obj)?
                             };
 
                             if let Some(rect) = annot.rect {
@@ -13360,13 +13555,16 @@ impl PageRenderer {
                                     },
                                 };
 
-                                let old_fonts = self.fonts.clone();
-                                let old_cs = self.color_spaces.clone();
-                                if let Some(res) = dict.get("Resources") {
-                                    if let Ok(res_obj) = doc.resolve_object(res) {
-                                        self.load_resources(doc, &res_obj)?;
-                                    }
-                                }
+                                let own = dict
+                                    .get("Resources")
+                                    .and_then(|own| doc.resolve_shared(own).ok());
+                                let outer = match own {
+                                    Some(own) => {
+                                        let holder = holder_of_resources(dict, None);
+                                        Some(self.enter_resources(doc, &own, holder)?)
+                                    },
+                                    None => None,
+                                };
 
                                 // With the fit in place the form's own
                                 // /BBox clip is meaningful again (§8.10.2
@@ -13409,8 +13607,9 @@ impl PageRenderer {
                                     None,
                                 )?;
 
-                                self.fonts = old_fonts;
-                                self.color_spaces = old_cs;
+                                if let Some(outer) = outer {
+                                    self.leave_resources(outer);
+                                }
                             }
                         }
                     }
@@ -13480,11 +13679,10 @@ impl PageRenderer {
         else {
             return Ok(false);
         };
-        let old_fonts = self.fonts.clone();
-        let old_cs = self.color_spaces.clone();
-        if let Some(res) = appearance.form_dict.get("Resources") {
-            self.load_resources(doc, res)?;
-        }
+        let outer = match appearance.form_dict.get("Resources") {
+            Some(own) => Some(self.enter_resources(doc, own, None)?),
+            None => None,
+        };
         let result = self.render_form_xobject_scoped(
             pixmap,
             &appearance.form_dict,
@@ -13499,8 +13697,9 @@ impl PageRenderer {
             None,
             None,
         );
-        self.fonts = old_fonts;
-        self.color_spaces = old_cs;
+        if let Some(outer) = outer {
+            self.leave_resources(outer);
+        }
         result.map(|()| true)
     }
 
@@ -13823,10 +14022,11 @@ impl PageRenderer {
     fn uncoloured_pattern_rgb(
         &self,
         doc: &PdfDocument,
-        base: &Object,
+        space: &Object,
         components: &[f32],
     ) -> Option<(f32, f32, f32)> {
-        let base = doc.resolve_object(base).unwrap_or_else(|_| base.clone());
+        let base = doc.resolve_shared(space);
+        let base = base.unwrap_or(crate::document::Resolved::Borrowed(space));
         let resolved =
             self.pipeline_resolve_components(doc, &self.color_spaces, &base, components, 1.0);
         if resolved.is_none() {
@@ -13840,7 +14040,7 @@ impl PageRenderer {
     pub(crate) fn pipeline_resolve_components(
         &self,
         doc: &PdfDocument,
-        color_spaces: &HashMap<String, Object>,
+        color_spaces: &ColorSpaces,
         space: &Object,
         components: &[f32],
         alpha: f32,
@@ -13884,7 +14084,7 @@ impl PageRenderer {
     fn run_pipeline_for_logical(
         &self,
         doc: &PdfDocument,
-        color_spaces: &HashMap<String, Object>,
+        color_spaces: &ColorSpaces,
         logical: LogicalColor<'_>,
         gs: &GraphicsState,
         side: PaintSide,
@@ -14131,7 +14331,7 @@ pub(crate) fn tone_table(
         return None;
     }
     let _nesting = NestingGuard::enter("a black-generation or undercolour-removal function")?;
-    let func = doc.resolve_object(obj).ok()?;
+    let func = doc.resolve_in_the_clear(obj).ok()?;
     if func.as_dict().is_none() {
         report_skipped(
             "a black-generation or undercolour-removal entry is not a function; the device \
@@ -14165,7 +14365,7 @@ fn parse_transfer_function(doc: &PdfDocument, obj: &Object) -> Option<SMaskTrans
     if let Some("Identity") = obj.as_name() {
         return Some(SMaskTransfer::Identity);
     }
-    let func = doc.resolve_object(obj).ok()?;
+    let func = doc.resolve_in_the_clear(obj).ok()?;
     if func.as_dict().is_none() {
         return Some(SMaskTransfer::Identity);
     }
@@ -14266,34 +14466,6 @@ fn mask_coverage_bounds(mask: &tiny_skia::Mask, width: u32) -> Option<(f32, f32,
         return None;
     }
     Some((x0 as f32, y0 as f32, x1 as f32, y1 as f32))
-}
-
-/// The half-open pixel box `[x0, y0, x1, y1]` enclosing every pixel of `dest`
-/// that differs from `snapshot`, both `w` x `h` RGBA8, or `None` when they are
-/// identical. Rows are compared whole, so the walk over an untouched canvas is
-/// `h` slice comparisons rather than `w * h` pixel reads.
-fn touched_bounds(dest: &[u8], snapshot: &[u8], w: usize, h: usize) -> Option<[usize; 4]> {
-    let row_bytes = w * 4;
-    let row_differs = |y: usize| {
-        let r = y * row_bytes..(y + 1) * row_bytes;
-        dest[r.clone()] != snapshot[r]
-    };
-    let y0 = (0..h).find(|&y| row_differs(y))?;
-    let y1 = (y0..h).rev().find(|&y| row_differs(y)).unwrap_or(y0);
-    let pixel_differs = |y: usize, x: usize| {
-        let off = y * row_bytes + x * 4;
-        dest[off..off + 4] != snapshot[off..off + 4]
-    };
-    let (mut x0, mut x1) = (w, 0);
-    for y in y0..=y1 {
-        if let Some(x) = (0..w).find(|&x| pixel_differs(y, x)) {
-            x0 = x0.min(x);
-        }
-        if let Some(x) = (0..w).rev().find(|&x| pixel_differs(y, x)) {
-            x1 = x1.max(x);
-        }
-    }
-    Some([x0, y0, x1 + 1, y1 + 1])
 }
 
 fn obj_to_f32(o: &Object) -> Option<f32> {
@@ -14417,14 +14589,11 @@ fn shading_ramp(
 /// Why a shading with no ramp paints nothing: it names no `/Function` at all,
 /// or it names one that did not resolve to colours (an unsupported function
 /// type, a missing `/ColorSpace`, an empty sample table).
-fn shading_unpainted_reason(
-    kind: &str,
-    shading: &std::collections::HashMap<String, Object>,
-) -> String {
-    if shading.contains_key("Function") {
+fn shading_unpainted_reason(kind: &str, has_function: bool) -> String {
+    if has_function {
         format!(
             "{kind} shading has a /Function that did not resolve to colours (unsupported \
-             function, missing /ColorSpace or no stops); nothing is painted"
+             function, missing /ColorSpace, no stops or a spent budget); nothing is painted"
         )
     } else {
         format!("{kind} shading has no /Function; nothing is painted")
@@ -14619,12 +14788,7 @@ impl KnockoutPass {
 
     /// The byte ranges of region `r` in a buffer of `bytes` bytes a pixel
     /// per plane, over every plane the buffer holds.
-    fn ranges(
-        &self,
-        r: PixelRect,
-        bytes: usize,
-        len: usize,
-    ) -> impl Iterator<Item = std::ops::Range<usize>> {
+    fn ranges(&self, r: PixelRect, bytes: usize, len: usize) -> impl Iterator<Item = Range<usize>> {
         let (w, h) = (self.width as usize, self.height as usize);
         let plane = w * h * bytes;
         let planes = if plane == 0 { 0 } else { len / plane };
@@ -14675,17 +14839,14 @@ impl KnockoutPass {
         let Some(r) = self.painting.take() else {
             return;
         };
-        let merge = |post: &[u8],
-                     backdrop: &[u8],
-                     result: &mut [u8],
-                     unit: usize,
-                     range: std::ops::Range<usize>| {
-            for at in range.step_by(unit) {
-                if post[at..at + unit] != backdrop[at..at + unit] {
-                    result[at..at + unit].copy_from_slice(&post[at..at + unit]);
+        let merge =
+            |post: &[u8], backdrop: &[u8], result: &mut [u8], unit: usize, range: Range<usize>| {
+                for at in range.step_by(unit) {
+                    if post[at..at + unit] != backdrop[at..at + unit] {
+                        result[at..at + unit].copy_from_slice(&post[at..at + unit]);
+                    }
                 }
-            }
-        };
+            };
         let ranges: Vec<_> = self.ranges(r, 4, self.backdrop.len()).collect();
         let shape = self.shape.take();
         match shape.as_ref() {
@@ -15373,12 +15534,6 @@ fn combine_transforms(base: Transform, ctm: &Matrix) -> Transform {
 /// current fill colour, its own colour operators ignored (§9.6.5) — rather
 /// than a `d0` glyph that colours itself. A description with neither
 /// operator is treated as `d0`, as `render_type3_glyph` treats it.
-/// A copy of the page raster to compose one paint against, counted.
-fn paint_snapshot(pixmap: &Pixmap) -> Vec<u8> {
-    crate::work::add(crate::work::Work::PaintSnapshotBytes, pixmap.data().len());
-    pixmap.data().to_vec()
-}
-
 /// Whether a Type 3 glyph's operators begin with `d1` (a stencil, §9.6.5)
 /// rather than `d0`.
 fn type3_operators_are_stencil(ops: &[Operator]) -> bool {
@@ -15468,17 +15623,11 @@ pub(crate) fn type3_font_matrix(font_dict: &HashMap<String, Object>) -> Transfor
 /// encryption support) or decodes a direct stream. Returns `None` for a
 /// non-stream object or on decode failure, so the caller skips the glyph.
 pub(crate) fn decode_type3_charproc(doc: &PdfDocument, obj: &Object) -> Option<Vec<u8>> {
-    if let Some(obj_ref) = obj.as_reference() {
-        let resolved = doc.load_object(obj_ref).ok()?;
-        if matches!(resolved, Object::Stream { .. }) {
-            return doc.decode_stream_with_encryption(&resolved, obj_ref).ok();
-        }
-        return None;
+    let glyph = doc.resolve_shared(obj).ok()?;
+    match &*glyph {
+        Object::Stream { .. } => doc.stream_data_at(obj).ok(),
+        _ => None,
     }
-    if matches!(obj, Object::Stream { .. }) {
-        return obj.decode_stream_data().ok();
-    }
-    None
 }
 
 /// Inclusive tile-index range `[lo, hi]` (along one axis) whose cells
@@ -15647,7 +15796,7 @@ fn is_image_mask_stream(mask_stream: &Object) -> bool {
 fn explicit_mask_coverage(
     doc: &PdfDocument,
     ref_obj: ObjectRef,
-    color_space_map: &HashMap<String, Object>,
+    color_space_map: &ColorSpaces,
     target: Option<(u32, u32)>,
 ) -> Option<image::GrayImage> {
     let mask_stream = doc.load_object(ref_obj).ok()?;
@@ -15669,7 +15818,7 @@ fn explicit_mask_coverage(
     }
     // A /Mask is mapped to the same unit square as the image it masks (pdf.md:23985), so
     // it is painted at the same footprint and needs no more detail.
-    let as_image = crate::extractors::images::extract_image_from_xobject_at(
+    let as_image = crate::extractors::images::extract_image_from_named_spaces_at(
         Some(doc),
         &mask_stream,
         Some(ref_obj),
@@ -15861,7 +16010,7 @@ pub(crate) fn image_opacity_masks(
     obj_ref: Option<ObjectRef>,
     pdf_image: &crate::extractors::PdfImage,
     components: usize,
-    color_space_map: &HashMap<String, Object>,
+    color_space_map: &ColorSpaces,
     target: Option<(u32, u32)>,
 ) -> Vec<image::GrayImage> {
     let Some(dict) = xobject.as_dict() else {
@@ -15881,7 +16030,7 @@ pub(crate) fn image_opacity_masks(
                     .to_string(),
             );
         }
-        crate::extractors::images::extract_image_from_xobject_at(
+        crate::extractors::images::extract_image_from_named_spaces_at(
             Some(doc),
             &soft,
             at,
@@ -16290,7 +16439,7 @@ fn color_key_mask_from_stream(
     let count = crate::limits::sample_buffer_len(width, height, 1, "colour-key mask").ok()?;
     let data = match obj_ref {
         Some(r) => doc.decode_stream_with_encryption(xobject, r).ok()?,
-        None => xobject.decode_stream_data().ok()?,
+        None => doc.stream_data_at(xobject).ok()?,
     };
     let ncomp = ranges.len();
     let (samples, bpc) = if filters.iter().any(|f| matches!(*f, "DCTDecode" | "DCT")) {
@@ -16502,38 +16651,26 @@ pub(crate) fn device_rgb_to_process(
 pub(crate) static APC_MATERIALIZED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// Counts the times a clip write found the mask shared and had to un-share
-/// it — since a fix by replacing the handle with a fresh mask rather than by
-/// copying the old one, but the count is the same. An earlier report's claim is that this
-/// is rare: a `q` that never clips again shares its parent's mask for its
-/// whole life and un-shares nothing. A test asserting *zero* would be
-/// satisfied by a build that had lost the sharing altogether, so the tests
-/// assert the relationship between un-shares and nested clips instead.
 #[cfg(test)]
-pub(crate) static CLIP_DEEP_COPIES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Counts pixels the soft-mask modulation skipped because the paint had not
+    /// touched them. The rendered page is identical either way — the skip
+    /// is exact — so the saving is only assertable through a counter.
+    ///
+    /// Counted for each thread: other tests render soft masks at the same time.
+    pub(crate) static SMASK_PIXELS_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
-/// Counts the pixels `intersect_mask_with_path` multiplied. The mask
-/// it produces is byte-identical to the library's full-surface intersection,
-/// so the saving is only assertable through a counter.
 #[cfg(test)]
-pub(crate) static CLIP_PIXELS_MULTIPLIED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Counts pixels the soft-mask modulation skipped because the paint had not
-/// touched them. The rendered page is identical either way — the skip
-/// is exact — so the saving is only assertable through a counter.
-#[cfg(test)]
-pub(crate) static SMASK_PIXELS_SKIPPED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Counts pixels of the soft-mask pixmap the `/BC` backdrop pre-fill left
-/// alone because the paint had not touched them. Those pixels are
-/// never read — the modulation skips them — so the rendered page is identical
-/// either way and the saving is only assertable through a counter.
-#[cfg(test)]
-pub(crate) static SMASK_BACKDROP_PIXELS_SKIPPED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Counts pixels of the soft-mask pixmap the `/BC` backdrop pre-fill left
+    /// alone because the paint had not touched them. Those pixels are
+    /// never read — the modulation skips them — so the rendered page is identical
+    /// either way and the saving is only assertable through a counter.
+    ///
+    /// Counted for each thread: other tests render soft masks at the same time.
+    pub(crate) static SMASK_BACKDROP_PIXELS_SKIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Counts images rejected because their unit square misses the canvas.
 /// The rendered page is identical either way — the image painted
@@ -16613,7 +16750,7 @@ struct OverprintSource {
 fn source_for_overprint(
     gs: &GraphicsState,
     fill_side: bool,
-    color_spaces: &HashMap<String, Object>,
+    color_spaces: &ColorSpaces,
 ) -> Option<OverprintSource> {
     let (space_name, color_cmyk, color_rgb, components, spot_inks) = if fill_side {
         (
@@ -16766,7 +16903,7 @@ fn source_for_overprint(
 /// conditions under which such implicit conversion is done cannot be
 /// specified in PDF" (NOTE 3). This renderer makes no such conversion, so a
 /// CMYK ICC paint is "any other process colour space" in Table 149.
-fn overprint_space_family<'a>(name: &'a str, color_spaces: &'a HashMap<String, Object>) -> &'a str {
+fn overprint_space_family<'a>(name: &'a str, color_spaces: &'a ColorSpaces) -> &'a str {
     const DEVICE: [&str; 3] = ["DeviceCMYK", "DeviceRGB", "DeviceGray"];
     if matches!(
         name,
@@ -16945,29 +17082,55 @@ enum AppearanceFit {
     Unknown,
 }
 
-/// `dict` with its `/BBox` and `/Matrix` resolved, entries included, where
-/// they are indirect (§7.3.10).
-fn with_direct_geometry(
+/// `object` if it is a number or a boolean, and `null` for any other, which may be of any
+/// size: for entries that are read at every paint and accept nothing else.
+fn scalar_or_null(object: &Object) -> Object {
+    match object {
+        Object::Integer(_) | Object::Real(_) | Object::Boolean(_) => object.clone(),
+        _ => Object::Null,
+    }
+}
+
+/// The `/BBox` and `/Matrix` of `dict`, resolved with their entries where they are
+/// indirect (§7.3.10).
+fn direct_geometry(
     dict: &std::collections::HashMap<String, Object>,
     doc: &PdfDocument,
 ) -> std::collections::HashMap<String, Object> {
-    let mut out = dict.clone();
-    for key in ["BBox", "Matrix"] {
-        let Some(value) = dict.get(key).and_then(|v| doc.resolve_object(v).ok()) else {
-            continue;
-        };
-        let value = match value {
-            Object::Array(items) => Object::Array(
-                items
-                    .iter()
-                    .map(|i| doc.resolve_object(i).unwrap_or_else(|_| i.clone()))
-                    .collect(),
-            ),
-            other => other,
-        };
-        out.insert(key.to_string(), value);
+    let scalar = |value: &Object| {
+        doc.resolve_shared(value)
+            .map_or(Object::Null, |v| scalar_or_null(&v))
+    };
+    let direct = |value: &Object| -> Object {
+        let resolved = doc.resolve_shared(value).ok();
+        match resolved.as_deref().and_then(Object::as_array) {
+            // The longer has six numbers; one more still shows as too many.
+            Some(items) => Object::Array(items.iter().take(7).map(scalar).collect()),
+            None => Object::Null,
+        }
+    };
+    ["BBox", "Matrix"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_string(), direct(dict.get(key)?))))
+        .collect()
+}
+
+/// `dict` with its [`direct_geometry`]: a copy only where that differs from what it holds.
+fn with_direct_geometry<'a>(
+    dict: &'a std::collections::HashMap<String, Object>,
+    doc: &PdfDocument,
+) -> std::borrow::Cow<'a, std::collections::HashMap<String, Object>> {
+    let is_indirect = |key: &str| match dict.get(key) {
+        Some(Object::Array(items)) => items.iter().any(|i| i.as_reference().is_some()),
+        Some(value) => value.as_reference().is_some(),
+        None => false,
+    };
+    if !is_indirect("BBox") && !is_indirect("Matrix") {
+        return std::borrow::Cow::Borrowed(dict);
     }
-    out
+    let mut out = dict.clone();
+    out.extend(direct_geometry(dict, doc));
+    std::borrow::Cow::Owned(out)
 }
 
 /// `page` for an annotation that does not rotate with the page (Table 165,
@@ -17099,20 +17262,20 @@ fn appearance_fit_matrix(
 /// dropped at the form boundary, so a form invoked inside a `re W n` painted
 /// across everything the clip was there to exclude.
 fn intersect_clips(
-    own: Option<tiny_skia::Mask>,
+    own: Option<(tiny_skia::Mask, DeviceRows)>,
     caller: Option<&tiny_skia::Mask>,
-) -> Option<tiny_skia::Mask> {
-    match (own, caller) {
-        (Some(mut m), Some(c)) => {
-            for (mv, cv) in m.data_mut().iter_mut().zip(c.data().iter()) {
-                *mv = (*mv).min(*cv);
-            }
-            Some(m)
-        },
-        (Some(m), None) => Some(m),
-        (None, Some(c)) => Some(c.clone()),
-        (None, None) => None,
+) -> Option<(tiny_skia::Mask, DeviceRows)> {
+    let Some((mut mask, rows)) = own else {
+        return caller.map(|caller| (caller.clone(), ALL_ROWS));
+    };
+    if let Some(caller) = caller {
+        let pixels = pixels_of_rows(rows, mask.width() as usize, mask.height() as usize);
+        let shown = &caller.data()[pixels.clone()];
+        for (own, shown) in mask.data_mut()[pixels].iter_mut().zip(shown) {
+            *own = (*own).min(*shown);
+        }
     }
+    Some((mask, rows))
 }
 
 /// Half the widest line width an appearance stream sets, in the form's own
@@ -17341,7 +17504,7 @@ fn form_bbox_clip_padded(
     pixmap: &Pixmap,
     transform: Transform,
     pad: f32,
-) -> Option<tiny_skia::Mask> {
+) -> Option<(tiny_skia::Mask, DeviceRows)> {
     let Some(Object::Array(arr)) = dict.get("BBox") else {
         return None;
     };
@@ -17357,9 +17520,9 @@ fn form_bbox_clip_padded(
     };
     let (x0, y0, x1, y1) = (n(0)?, n(1)?, n(2)?, n(3)?);
     // A zero extent on either axis bounds no region, so the clip hides the
-    // whole form (Table 95: the box clips it), as poppler paints it.
+    // whole form (Table 95: the box clips it).
     if (x1 - x0).abs() <= f32::EPSILON || (y1 - y0).abs() <= f32::EPSILON {
-        return tiny_skia::Mask::new(pixmap.width(), pixmap.height());
+        return clear_mask(pixmap.width(), pixmap.height()).map(|mask| (mask, NO_ROWS));
     }
     let pad = if pad.is_finite() && pad > 0.0 {
         pad
@@ -17385,7 +17548,7 @@ fn form_bbox_clip_padded(
     //
     // Measured on a luminosity soft mask whose /BBox maps to exactly the outer
     // extent of the stroke it bounds: with the clip we sat 0.54 grey levels
-    // off MuPDF, without it 0.06. Rasterising non-antialiased instead makes it
+    // off the reference, without it 0.06. Rasterising non-antialiased instead makes it
     // worse (0.68), because a box ending on a half-pixel then loses the whole
     // column rather than half of it.
     let inflate = {
@@ -17415,24 +17578,22 @@ fn form_bbox_clip_padded(
     if !device_bounds_rasterizable(&path, transform) {
         return None;
     }
-    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height())?;
+    let mut mask = clear_mask(pixmap.width(), pixmap.height())?;
     mask.fill_path(&path, tiny_skia::FillRule::Winding, true, transform);
-    Some(mask)
+    Some((mask, rows_of_fill(&path, transform)))
 }
 
-/// Build a clip path deferred by a `W` that preceded its path.
+/// Build the clip path that a `W` asked for.
 ///
 /// ISO 32000-1:2008 §8.5.4: "The clipping path shall not be modified until the
 /// succeeding path-painting operator." Called at each painting operator, just
 /// before [`apply_pending_clip`], so the path is the one that operator is about
 /// to paint.
 ///
-/// A `W` whose path was already available is handled at `W` itself and leaves
-/// `deferred` empty, so the ordinary case does not come through here at all.
 /// The marker is only cleared once a path has actually been built from it: a
 /// painting operator that still has no path leaves the `W` pending, which is
 /// what lets `W` ... `n` ... `re` ... `f` clip the fill.
-fn materialise_deferred_clip(
+pub(crate) fn materialise_deferred_clip(
     pending_clip: &mut Option<(tiny_skia::Path, tiny_skia::FillRule)>,
     deferred: &mut Option<tiny_skia::FillRule>,
     current_path: &PathBuilder,
@@ -17443,6 +17604,7 @@ fn materialise_deferred_clip(
     let Some(rule) = *deferred else {
         return;
     };
+    crate::work::add(crate::work::Work::ClipPathCopies, 1);
     if let Some(path) = current_path.clone().finish() {
         *pending_clip = Some((path, rule));
         *deferred = None;
@@ -17450,85 +17612,6 @@ fn materialise_deferred_clip(
         *pending_clip = Some((empty, rule));
         *deferred = None;
     }
-}
-
-/// `existing` intersected with `path` under `transform`, computed only where
-/// the path can have coverage.
-///
-/// This is `tiny_skia::Mask::intersect_path` — the path rasterised
-/// antialiased, then `(a * b + 128 + ((a * b + 128) >> 8)) >> 8` per pixel —
-/// with the work confined to the path's device bounds. The library
-/// rasterises into a second surface-sized mask and multiplies every pixel of
-/// the two, so a `re W n` inside a `q` cost three passes over the page
-/// however small the rectangle; on a page of 72 form-field widgets, each
-/// clipping to its own 140 x 20 pt box, that `n` was two thirds of what
-/// every widget cost.
-///
-/// Byte-identical to the library call. Outside the path's bounds its coverage
-/// is zero and the product is zero, which is what the fresh mask holds.
-/// Inside, the path is rasterised with an integer pixel translation, and an
-/// integer shift of an `f32` below 2^24 is exact, so the scan converter sees
-/// the same fractional coordinates it would on the full surface and lays
-/// down the same coverage; the bounds are grown a pixel each way so no
-/// antialiased fringe is cut. `tests` pins the equality against the library
-/// on a copy of the same mask. `None` when the path cannot be transformed,
-/// and the caller falls back to the library.
-fn intersect_mask_with_path(
-    existing: &tiny_skia::Mask,
-    path: &tiny_skia::Path,
-    fill_rule: tiny_skia::FillRule,
-    transform: Transform,
-) -> Option<tiny_skia::Mask> {
-    let (w, h) = (existing.width(), existing.height());
-    // Above 8191 pixels the library rasterises in tiles; below 2^24 an
-    // integer translation of an `f32` is exact. Outside either, the library
-    // does the work so that the answer stays its own.
-    const TILING_STARTS: u32 = 8192;
-    const EXACT_SHIFT: f32 = 16_777_216.0;
-    if w >= TILING_STARTS || h >= TILING_STARTS {
-        return None;
-    }
-    let device_path = path.clone().transform(transform)?;
-    let b = device_path.bounds();
-    if [b.left(), b.top(), b.right(), b.bottom()]
-        .iter()
-        .any(|c| !c.is_finite() || c.abs() > EXACT_SHIFT)
-    {
-        return None;
-    }
-    let mut out = tiny_skia::Mask::new(w, h)?;
-    let x0 = (b.left().floor() as i64 - 1).clamp(0, w as i64);
-    let y0 = (b.top().floor() as i64 - 1).clamp(0, h as i64);
-    let x1 = (b.right().ceil() as i64 + 1).clamp(0, w as i64);
-    let y1 = (b.bottom().ceil() as i64 + 1).clamp(0, h as i64);
-    if x1 <= x0 || y1 <= y0 {
-        // The path misses the surface: nothing survives the intersection.
-        return Some(out);
-    }
-    let (rw, rh) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let mut coverage = tiny_skia::Mask::new(rw, rh)?;
-    coverage.fill_path(
-        &device_path,
-        fill_rule,
-        true,
-        Transform::from_translate(-(x0 as f32), -(y0 as f32)),
-    );
-    #[cfg(test)]
-    CLIP_PIXELS_MULTIPLIED
-        .fetch_add(u64::from(rw) * u64::from(rh), std::sync::atomic::Ordering::Relaxed);
-    let (src, cov, dst) = (existing.data(), coverage.data(), out.data_mut());
-    let (w, x0, y0, rw) = (w as usize, x0 as usize, y0 as usize, rw as usize);
-    for row in 0..rh as usize {
-        let page = (y0 + row) * w + x0;
-        let cov_row = &cov[row * rw..(row + 1) * rw];
-        let src_row = &src[page..page + rw];
-        for ((d, s), c) in dst[page..page + rw].iter_mut().zip(src_row).zip(cov_row) {
-            // tiny-skia's `premultiply_u8`.
-            let prod = u32::from(*s) * u32::from(*c) + 128;
-            *d = ((prod + (prod >> 8)) >> 8) as u8;
-        }
-    }
-    Some(out)
 }
 
 /// Fewest saved graphics-state levels that may each hold their own clip mask,
@@ -17573,7 +17656,7 @@ pub(crate) fn shared_empty_mask(width: u32, height: u32) -> Option<Arc<tiny_skia
 
 fn apply_pending_clip(
     pending_clip: &mut Option<(tiny_skia::Path, tiny_skia::FillRule)>,
-    clip_stack: &mut Vec<Option<Arc<tiny_skia::Mask>>>,
+    clip_stack: &mut ClipStack,
     pixmap: &Pixmap,
     base_transform: Transform,
     gs_stack: &GraphicsStateStack,
@@ -17608,10 +17691,8 @@ fn apply_pending_clip(
                 );
                 // An all-zero mask: nothing subsequent paints, which is what a
                 // clip excluding the whole page means.
-                if let Some(empty) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) {
-                    if let Some(slot) = clip_stack.last_mut() {
-                        *slot = Some(Arc::new(empty));
-                    }
+                if let Some(empty) = clear_mask(pixmap.width(), pixmap.height()) {
+                    clip_stack.set(Arc::new(empty), [0; 4]);
                 }
                 return;
             }
@@ -17619,69 +17700,9 @@ fn apply_pending_clip(
             return;
         }
 
-        // Each saved level whose clip narrows keeps a page-sized mask so that
-        // `Q` restores the enclosing one; a stream nesting thousands of
-        // levels held thousands of them. Past `max_clip_mask_depth` levels a
-        // clip that would need a new mask gets one shared empty mask instead:
-        // nothing deeper is painted — the direction a limit must err in,
-        // painting less rather than more — and the loss is reported.
-        let depth = clip_stack.len();
-        let Some(slot) = clip_stack.last_mut() else {
-            return;
-        };
-        let needs_new_mask = slot.as_ref().is_none_or(|m| Arc::strong_count(m) > 1);
-        let max_depth = max_clip_mask_depth(pixmap.width(), pixmap.height());
-        if depth > max_depth && needs_new_mask {
-            let empty = shared_empty_mask(pixmap.width(), pixmap.height());
-            if !slot
-                .as_ref()
-                .zip(empty.as_ref())
-                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-            {
-                report_skipped(format!(
-                    "a clipping path nested {depth} graphics states deep, past the \
-                     {max_depth} that are kept, is not applied; what it encloses is \
-                     not painted"
-                ));
-            }
-            *slot = empty;
-            return;
-        }
-        match slot {
-            // Intersect the new clip path into the current scope's mask.
-            //
-            // The result is a fresh mask, never a write through the handle:
-            // `q` shares the mask with the enclosing scope rather than copying
-            // it, so the handle here may still be the parent's, and
-            // narrowing it in place would narrow the parent's clip too, where
-            // §8.4.4 gives `Q` the job of restoring exactly the state `q`
-            // saved. `tests/test_nested_clip_does_not_leak_into_the_enclosing_
-            // scope.rs` is the assertion that fails if that is ever done.
-            //
-            // `intersect_mask_with_path` computes the product only over the
-            // path's device bounds, so what this costs is one zeroed page-
-            // sized allocation plus work proportional to the clip, not the
-            // three full-page passes of `Arc::make_mut` (copy) followed by
-            // `Mask::intersect_path` (rasterise a second page, multiply every
-            // pixel) that a `re W n` inside a `q` used to pay however small the
-            // rectangle. The library call remains the fallback for a
-            // path the bounded form declines.
-            Some(existing_mask) => {
-                #[cfg(test)]
-                if Arc::strong_count(existing_mask) > 1 {
-                    CLIP_DEEP_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                match intersect_mask_with_path(existing_mask, &path, fill_rule, transform) {
-                    Some(narrowed) => *existing_mask = Arc::new(narrowed),
-                    None => Arc::make_mut(existing_mask)
-                        .intersect_path(&path, fill_rule, true, transform),
-                }
-            },
-            None => {
-                let mut new_mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height()).unwrap();
-                new_mask.fill_path(&path, fill_rule, true, transform);
-                *slot = Some(Arc::new(new_mask));
-            },
+        let size = (pixmap.width(), pixmap.height());
+        if clip_stack.may_narrow(clip_stack.saved() + 1, size) {
+            clip_stack.narrow(&path, fill_rule, transform, size, product_rounded);
         }
     }
 }
@@ -18238,7 +18259,7 @@ fn composite_spot(plane: &mut u8, ink: f32, opacity: f32, mode: &str, under: u8)
 }
 
 /// The alpha of the pixel `px` of `backdrop`; opaque where none was kept.
-fn alpha_at(backdrop: Option<&[u8]>, px: usize) -> u8 {
+fn alpha_at(backdrop: Option<&Backdrop>, px: usize) -> u8 {
     backdrop.map_or(255, |shown| shown[px * 4 + 3])
 }
 
@@ -18247,7 +18268,7 @@ fn alpha_at(backdrop: Option<&[u8]>, px: usize) -> u8 {
 struct Coverage {
     levels: Vec<u8>,
     /// No pixel outside this range is covered.
-    marked: std::ops::Range<usize>,
+    marked: Range<usize>,
 }
 
 impl std::ops::Deref for Coverage {
@@ -18268,11 +18289,20 @@ impl Coverage {
 
 /// The pixels of the rows from the first to the last of `rows`, of a page of
 /// `width` by `height`.
-fn pixels_of_rows(rows: (f32, f32), width: usize, height: usize) -> std::ops::Range<usize> {
-    // A cast to an integer keeps within its range, and makes NaN 0.
-    let first = (rows.0.floor() as usize).min(height);
-    let end = (rows.1.ceil() as usize).clamp(first, height);
-    first * width..end * width
+fn pixels_of_rows(rows: DeviceRows, width: usize, height: usize) -> Range<usize> {
+    let rows = rows_on_page(rows, u32::try_from(height).unwrap_or(u32::MAX));
+    rows.start * width..rows.end * width
+}
+
+/// The rows an image, the unit square under `transform`, can mark.
+fn rows_of_image(transform: Transform) -> DeviceRows {
+    /// Resampling and anti-aliasing reach past the image's edge by less, and an image
+    /// thinner than a pixel is drawn a pixel high.
+    const ROWS_PAST_AN_IMAGE: f32 = 3.0;
+    let unit_square = tiny_skia::Rect::from_xywh(0.0, 0.0, 1.0, 1.0);
+    unit_square
+        .and_then(|square| super::device_box(square, transform, ROWS_PAST_AN_IMAGE))
+        .map_or(ALL_ROWS, |(_, top, _, bottom)| (top, bottom))
 }
 
 /// The pixels `coverage` marks, each with its coverage. Most paints mark few of

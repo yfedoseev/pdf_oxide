@@ -32,6 +32,14 @@ pub enum OcgPolicy {
 
 /// Options controlling a destructive redaction / sanitization pass.
 ///
+/// Text that follows removed text on its line is moved back to the region, by less
+/// than its own size, as its place would tell how wide the removed text was. Text
+/// after a gap wider than its size, as in the next column, and text in a clip of its
+/// own stay. So does what is no text: an underline, a highlight or a link of moved
+/// text is then beside it. The place of what stays can still tell that width, and so
+/// can the end of a justified line. Where that matters, mark the whole line, or the
+/// underline too.
+///
 /// Defaults are *safe*: metadata, JavaScript and embedded files are
 /// scrubbed, hidden layers stripped, and an opaque overlay is drawn even
 /// when the source `/Redact` annotation had no `/IC` (a transparent
@@ -108,7 +116,12 @@ pub struct RedactionReport {
     /// necessarily annotations. Treat it as a did-work signal, not an
     /// annotation-specific metric, when consuming a sanitize report.
     pub annotations_removed: usize,
-    /// Fonts whose `/Widths`/`/ToUnicode` were scrubbed.
+    /// Fonts that removed text was in, counted on each page. A save writes the
+    /// widths, names and `/ToUnicode` text of such a font only for what the
+    /// document still shows in it. A font that cannot be reduced so, as one written
+    /// in the resources themselves, is saved whole with a warning
+    /// ([`PdfDocument::structured_warnings`](crate::PdfDocument::structured_warnings)),
+    /// and an embedded font program is always written whole.
     pub fonts_scrubbed: usize,
     /// Total bytes removed from the document (best-effort estimate).
     pub bytes_removed: u64,

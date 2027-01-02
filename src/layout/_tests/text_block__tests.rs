@@ -538,6 +538,7 @@ fn text_rise_zero_serde_omitted() {
         text: "2".to_string(),
         snap_shift: 0.0,
         drawn_parts: Vec::new(),
+        past_pen: Vec::new(),
         text_rise: 0.33,
         ..TextSpan::default()
     };
